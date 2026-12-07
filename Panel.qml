@@ -70,7 +70,7 @@ Item {
 
   // Tab seats.
   property string activeTab: "server"
-  readonly property var tabIds: ["server", "sessions", "terminal", "status"]
+  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status"]
 
   // UI state (bin/rex-state): loaded once per open; the active tab
   // and the terminal selection are panel controls persisted there.
@@ -84,6 +84,17 @@ Item {
   property var procs: null
   property var blockRecords: []
 
+  // Blocks seat state (v0.2.0): the spawn target session, the
+  // block under inspection (session.describe_block's reply), and
+  // the directory browser's current listing.
+  property string blocksSessionId: ""
+  property string inspectSessionId: ""
+  property string inspectBlockId: ""
+  property var inspectInfo: null
+  property var browseListing: null
+  property string browsePath: ""
+  property string methodNote: ""
+
   // Destructive confirm arm: {kind, sessionId, blockId, label}.
   // Set by a first tap, cleared by the timer or by firing.
   property var confirmArm: null
@@ -95,9 +106,13 @@ Item {
 
   readonly property bool busy: actProcess.running || screenProcess.running
     || procsProcess.running || statusProcess.running
+    || blocksProcess.running
     || updateCheckProcess.running || pluginUpdateProcess.running
 
-  // Every terminal block on the server, flattened for the picker.
+  // Every terminal block on the server, flattened for the picker
+  // — placed blocks per window, then the session's detached ones
+  // (a detached terminal answers format/write exactly like a
+  // placed one; the picker says which it is).
   readonly property var terminalBlocks: {
     var out = []
     var ss = probe.sessions || []
@@ -115,8 +130,80 @@ Item {
           }
         }
       }
+      var det = ss[i].detached_blocks || []
+      for (var d = 0; d < det.length; d++) {
+        if (det[d].creator_name === "com.superlogical.terminal") {
+          out.push({ sessionId: ss[i].session_id,
+                     sessionLabel: ss[i].label,
+                     windowLabel: "(detached)",
+                     blockId: det[d].block_id,
+                     blockLabel: det[d].label })
+        }
+      }
     }
     return out
+  }
+
+  // Every block on the server, flattened for the Blocks tab's
+  // inspector picker: {sessionId, sessionLabel, blockId,
+  // blockLabel, creatorName, flavor, placed}.
+  readonly property var allBlocks: {
+    var out = []
+    var ss = probe.sessions || []
+    for (var i = 0; i < ss.length; i++) {
+      var wins = ss[i].windows || []
+      for (var w = 0; w < wins.length; w++) {
+        var blks = wins[w].blocks || []
+        for (var b = 0; b < blks.length; b++) {
+          out.push({ sessionId: ss[i].session_id,
+                     sessionLabel: ss[i].label,
+                     blockId: blks[b].block_id,
+                     blockLabel: blks[b].label,
+                     creatorName: blks[b].creator_name,
+                     flavor: blks[b].flavor,
+                     placed: true })
+        }
+      }
+      var det = ss[i].detached_blocks || []
+      for (var d = 0; d < det.length; d++) {
+        out.push({ sessionId: ss[i].session_id,
+                   sessionLabel: ss[i].label,
+                   blockId: det[d].block_id,
+                   blockLabel: det[d].label,
+                   creatorName: det[d].creator_name,
+                   flavor: det[d].flavor,
+                   placed: false })
+      }
+    }
+    return out
+  }
+
+  // The Blocks tab's spawn target: the picked session, or the
+  // first session when the pick is stale.
+  readonly property var blocksSession: {
+    var ss = probe.sessions || []
+    for (var i = 0; i < ss.length; i++)
+      if (ss[i].session_id === blocksSessionId) return ss[i]
+    return ss.length > 0 ? ss[0] : null
+  }
+
+  // The inspected block's described method names ([] until a
+  // describe lands) — the browser and info/state buttons key off
+  // what the block itself reports, never a hardcoded list.
+  readonly property var inspectMethods: {
+    if (!inspectInfo || !inspectInfo.api || !inspectInfo.api.methods)
+      return []
+    return Object.keys(inspectInfo.api.methods).sort()
+  }
+
+  // The allBlocks entry for the block under inspection (null
+  // when nothing is picked or the pick went stale).
+  readonly property var inspectEntry: {
+    var all = root.allBlocks
+    for (var i = 0; i < all.length; i++)
+      if (all[i].sessionId === inspectSessionId
+          && all[i].blockId === inspectBlockId) return all[i]
+    return null
   }
 
   function open(payloadJson) {
@@ -218,6 +305,14 @@ Item {
       root.notice = "session created: " + String(r.session_id || "")
     else if (op === "new-window")
       root.notice = "window created: " + String(r.window_id || "")
+    else if (op === "spawn-block")
+      root.notice = "block spawned (detached): " + String(r.block_id || "")
+    else if (op === "spawn-window")
+      root.notice = "window spawned: " + String(r.window_id || "")
+    else if (op === "spawn-split")
+      root.notice = "split spawned: " + String((r.block_ids || []).join(", "))
+    else if (op === "place-block")
+      root.notice = "block placed in the window"
     else if (op === "destroy-session")
       root.notice = "session destroyed"
     else if (op === "close-block")
@@ -242,6 +337,102 @@ Item {
     if (label !== "") argv.push(label)
     root.runAct("new-window", argv)
     newWindowField.text = ""
+  }
+
+  // ------------------------------------------------------------
+  // Blocks seat (v0.2.0): spawn any flavor the server enumerates
+  // into the picked session, inspect any block's own described
+  // API, browse directories on blocks that describe list_dir.
+
+  function spawnFlavor(verb, flavor) {
+    var sess = root.blocksSession
+    if (!sess) {
+      root.notice = "no session to spawn into — create one on the Sessions tab first"
+      return
+    }
+    var argv = [verb, sess.session_id, flavor]
+    var label = spawnLabelField.text.trim()
+    var opts = spawnOptionsField.text.trim()
+    if (label !== "") argv.push(label)
+    if (opts !== "") argv.push(opts)
+    root.runAct(verb, argv)
+  }
+
+  property string blocksPendingOp: ""
+
+  function runBlocksRead(op, argv) {
+    if (blocksProcess.running) {
+      root.notice = "busy — one read at a time"
+      return
+    }
+    root.blocksPendingOp = op
+    blocksProcess.command = [root.actPath].concat(argv)
+    blocksProcess.running = true
+  }
+
+  function applyBlocksRead(text) {
+    var r = null
+    try { r = JSON.parse(String(text || "")) } catch (e) { r = null }
+    var op = root.blocksPendingOp
+    root.blocksPendingOp = ""
+    if (!r || r.ok !== true) {
+      root.notice = "read failed: "
+        + (r && r.error ? String(r.error) : "no answer from rex-act")
+      return
+    }
+    if (op === "describe-block") {
+      root.inspectInfo = r.description || null
+      root.browseListing = null
+      root.browsePath = ""
+      root.methodNote = ""
+      // A block that describes list_dir opens its browser at the
+      // root listing right away.
+      if (root.inspectMethods.indexOf("list_dir") >= 0)
+        root.browseDir("")
+    } else if (op === "list-dir") {
+      root.browseListing = r.listing || null
+      if (r.listing) root.browsePath = String(r.listing.path || "")
+    } else if (op === "tunnel-info") {
+      root.methodNote = JSON.stringify(r.info || {}, null, 1)
+    } else if (op === "block-state") {
+      root.methodNote = JSON.stringify(r.state || {}, null, 1)
+    } else if (op === "block-method") {
+      root.methodNote = JSON.stringify(r.result || {}, null, 1)
+    }
+  }
+
+  function inspectBlock(sessionId, blockId) {
+    root.inspectSessionId = sessionId
+    root.inspectBlockId = blockId
+    root.inspectInfo = null
+    root.browseListing = null
+    root.browsePath = ""
+    root.methodNote = ""
+    root.runBlocksRead("describe-block",
+      ["describe-block", sessionId, blockId])
+  }
+
+  function browseDir(path) {
+    var argv = ["list-dir", root.inspectSessionId, root.inspectBlockId]
+    if (path) argv.push(path)
+    root.runBlocksRead("list-dir", argv)
+  }
+
+  function browseUp() {
+    var p = root.browsePath
+    if (!p || p === "/") return
+    var cut = p.replace(/\/+$/, "").lastIndexOf("/")
+    root.browseDir(cut <= 0 ? "/" : p.substring(0, cut))
+  }
+
+  function callDescribedMethod(name) {
+    root.runBlocksRead("block-method",
+      ["block-method", root.inspectSessionId, root.inspectBlockId, name])
+  }
+
+  function placeInspected(anchorBlockId) {
+    root.runAct("place-block", ["place-block", root.inspectSessionId,
+      root.inspectBlockId, anchorBlockId])
   }
 
   // The two-tap confirm (H4 human auth): first tap arms, second
@@ -407,6 +598,9 @@ Item {
         for (var b = 0; b < blks.length; b++)
           if (blks[b].block_id === blockId) return ss[i].session_id
       }
+      var det = ss[i].detached_blocks || []
+      for (var d = 0; d < det.length; d++)
+        if (det[d].block_id === blockId) return ss[i].session_id
     }
     return ""
   }
@@ -496,6 +690,15 @@ Item {
           if (r && r.ok === true) root.blockRecords = r.records || []
         } catch (e) { /* the next cycle reads again */ }
       }
+    }
+  }
+
+  Process {
+    id: blocksProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: function (text) { root.applyBlocksRead(text) }
     }
   }
 
@@ -682,7 +885,7 @@ Item {
             Text {
               anchors.fill: parent
               text: probe.state === "missing"
-                ? "Rex is not installed on this machine. Install Rex (Superlogical) and this panel lights up — it drives the server through the rex CLI."
+                ? "Rex is not installed on this machine. Install Rex (Superlogical) and this panel lights up — it drives the server over the server's own socket protocol (bin/rex-bridge), with the rex CLI as fallback."
                 : "The Rex server is not answering. Start Rex on this machine; this panel never starts or stops the server itself."
               color: Color.foreground
               font.pixelSize: Style.font.body
@@ -705,6 +908,11 @@ Item {
               text: "Sessions"
               font.bold: root.activeTab === "sessions"
               onClicked: root.selectTab("sessions")
+            }
+            Button {
+              text: "Blocks"
+              font.bold: root.activeTab === "blocks"
+              onClicked: root.selectTab("blocks")
             }
             Button {
               text: "Terminal"
@@ -733,7 +941,7 @@ Item {
 
               Text {
                 Layout.fillWidth: true
-                text: "The Rex server on this machine: the background process that owns every session, window, and terminal. This panel is a client of it, through the rex CLI."
+                text: "The Rex server on this machine: the background process that owns every session, window, and terminal. This panel is a client of it — over the server's own socket protocol via bin/rex-bridge, with the rex CLI as fallback (this probe rode: " + (probe.transport ? String(probe.transport.mode || "?") : "?") + ")."
                 color: Qt.darker(Color.foreground, 1.5)
                 font.pixelSize: Style.font.caption
                 wrapMode: Text.Wrap
@@ -988,6 +1196,46 @@ Item {
                     }
                   }
 
+                  Repeater {
+                    model: modelData.detached_blocks || []
+                    delegate: RowLayout {
+                      required property var modelData
+                      Layout.fillWidth: true
+                      spacing: Style.space(8)
+
+                      Text {
+                        Layout.fillWidth: true
+                        text: (modelData.label || "(unnamed)")
+                          + " · " + String(modelData.creator_name || "")
+                              .replace("com.superlogical.", "")
+                          + " · detached"
+                        color: Qt.darker(Color.foreground, 1.3)
+                        font.pixelSize: Style.font.bodySmall
+                        elide: Text.ElideRight
+                      }
+
+                      Button {
+                        visible: modelData.creator_name
+                          === "com.superlogical.terminal"
+                        text: "Terminal"
+                        onClicked: root.selectBlock(
+                          root.sessionIdOfBlock(modelData.block_id),
+                          modelData.block_id, true)
+                      }
+                      Button {
+                        text: "Inspect"
+                        onClicked: {
+                          root.blocksSessionId =
+                            root.sessionIdOfBlock(modelData.block_id)
+                          root.inspectBlock(
+                            root.sessionIdOfBlock(modelData.block_id),
+                            modelData.block_id)
+                          root.selectTab("blocks")
+                        }
+                      }
+                    }
+                  }
+
                   RowLayout {
                     Layout.fillWidth: true
                     spacing: Style.space(8)
@@ -1017,6 +1265,358 @@ Item {
                         modelData.session_id, "")
                     }
                   }
+                }
+              }
+            }
+          }
+
+          // --------------------------------------------------
+          // BLOCKS seat: spawn anything the server enumerates;
+          // inspect any block's own described API.
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(10)
+            visible: root.activeTab === "blocks"
+
+            Text {
+              Layout.fillWidth: true
+              visible: probe.state === "up"
+              text: "Everything spawnable here is enumerated live from the server (block_creator.list) — the panel hardcodes no creator, flavor, or method. A detached block runs in its session with no window until it is placed; a window or split spawn lands placed."
+              color: Qt.darker(Color.foreground, 1.5)
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(8)
+              visible: probe.state === "up"
+
+              Text {
+                text: "Spawn into:"
+                color: Color.foreground
+                font.pixelSize: Style.font.body
+              }
+              Repeater {
+                model: probe.sessions
+                delegate: Button {
+                  required property var modelData
+                  text: modelData.label || root.shortId(modelData.session_id)
+                  font.bold: root.blocksSession
+                    && root.blocksSession.session_id === modelData.session_id
+                  onClicked: root.blocksSessionId = modelData.session_id
+                }
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: probe.state === "up" && probe.sessions.length === 0
+              text: "No sessions yet — create one on the Sessions tab, then spawn into it here."
+              color: Color.foreground
+              font.pixelSize: Style.font.body
+            }
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(8)
+              visible: probe.state === "up"
+
+              TextField {
+                id: spawnLabelField
+                Layout.fillWidth: true
+                placeholderText: "label for the spawned block (optional)"
+              }
+              TextField {
+                id: spawnOptionsField
+                Layout.fillWidth: true
+                placeholderText: "options JSON (optional) — keys are listed per flavor below"
+              }
+            }
+            Text {
+              Layout.fillWidth: true
+              visible: probe.state === "up"
+              text: "Some flavors need options to start: a tunnel.dial block needs a host or a path, for example {\"host\":\"127.0.0.1\",\"port\":8765}."
+              color: Qt.darker(Color.foreground, 1.5)
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Repeater {
+              model: root.activeTab === "blocks" ? probe.creators : []
+              delegate: GroupBox {
+                required property var modelData
+                Layout.fillWidth: true
+                title: (modelData.title || modelData.name)
+                  + "  ·  " + String((modelData.methods || []).length)
+                  + " methods"
+
+                ColumnLayout {
+                  anchors.fill: parent
+                  spacing: Style.space(6)
+
+                  Text {
+                    Layout.fillWidth: true
+                    visible: !!modelData.description
+                    text: String(modelData.description || "")
+                    color: Qt.darker(Color.foreground, 1.5)
+                    font.pixelSize: Style.font.caption
+                    wrapMode: Text.Wrap
+                  }
+                  Text {
+                    Layout.fillWidth: true
+                    text: String(modelData.name || "")
+                    color: Qt.darker(Color.foreground, 1.5)
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  Repeater {
+                    model: modelData.flavors || []
+                    delegate: ColumnLayout {
+                      required property var modelData
+                      Layout.fillWidth: true
+                      spacing: Style.space(2)
+
+                      Text {
+                        Layout.fillWidth: true
+                        text: (modelData.title || modelData.flavor)
+                          + "  ·  " + String(modelData.flavor || "")
+                            .replace("com.superlogical.", "")
+                        color: Color.foreground
+                        font.pixelSize: Style.font.bodySmall
+                        wrapMode: Text.Wrap
+                      }
+                      Text {
+                        Layout.fillWidth: true
+                        text: (modelData.option_keys || []).length > 0
+                          ? "options: " + (modelData.option_keys || []).join(", ")
+                          : "options: none"
+                        color: Qt.darker(Color.foreground, 1.5)
+                        font.pixelSize: Style.font.caption
+                        wrapMode: Text.Wrap
+                      }
+                      RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Style.space(8)
+
+                        Button {
+                          text: "Spawn window"
+                          enabled: !actProcess.running
+                          onClicked: root.spawnFlavor("spawn-window",
+                            modelData.flavor)
+                        }
+                        Button {
+                          text: "Spawn split"
+                          enabled: !actProcess.running
+                          onClicked: root.spawnFlavor("spawn-split",
+                            modelData.flavor)
+                        }
+                        Button {
+                          text: "Spawn detached"
+                          enabled: !actProcess.running
+                          onClicked: root.spawnFlavor("spawn-block",
+                            modelData.flavor)
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Inspect a block"
+              visible: probe.state === "up"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(6)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "Pick a block to read the API it describes for itself (session.describe_block). The directory browser and the method buttons below appear only when the block's own API offers them."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+
+                Repeater {
+                  model: root.allBlocks
+                  delegate: Button {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: (modelData.blockLabel || "(unnamed)")
+                      + " · " + String(modelData.creatorName || "")
+                          .replace("com.superlogical.", "")
+                      + (modelData.placed ? "" : " · detached")
+                      + " · in " + (modelData.sessionLabel || "")
+                    font.bold: root.inspectBlockId === modelData.blockId
+                    onClicked: root.inspectBlock(modelData.sessionId,
+                      modelData.blockId)
+                  }
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.inspectInfo !== null
+                  text: root.inspectInfo
+                    ? "methods (" + root.inspectMethods.length + "): "
+                      + root.inspectMethods.join(", ")
+                    : ""
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.inspectInfo !== null
+                    && root.inspectInfo.api
+                    && root.inspectInfo.api.events
+                    && Object.keys(root.inspectInfo.api.events).length > 0
+                  text: root.inspectInfo && root.inspectInfo.api
+                    && root.inspectInfo.api.events
+                    ? "events: " + Object.keys(root.inspectInfo.api.events).join(", ")
+                    : ""
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+
+                Repeater {
+                  model: root.inspectMethods
+                  delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: Style.space(8)
+                    visible: {
+                      var m = root.inspectInfo && root.inspectInfo.api
+                        ? (root.inspectInfo.api.methods || {})[modelData]
+                        : null
+                      var req = m && m.input_schema
+                        ? (m.input_schema.required || []) : ["x"]
+                      return req.length === 0
+                    }
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: String(modelData)
+                      color: Color.foreground
+                      font.pixelSize: Style.font.bodySmall
+                      elide: Text.ElideRight
+                    }
+                    Button {
+                      text: "Call"
+                      enabled: !blocksProcess.running
+                      onClicked: {
+                        if (modelData === "info")
+                          root.runBlocksRead("tunnel-info",
+                            ["tunnel-info", root.inspectSessionId,
+                             root.inspectBlockId])
+                        else if (modelData === "state")
+                          root.runBlocksRead("block-state",
+                            ["block-state", root.inspectSessionId,
+                             root.inspectBlockId])
+                        else
+                          root.callDescribedMethod(modelData)
+                      }
+                    }
+                  }
+                }
+
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+                  visible: root.inspectMethods.indexOf("list_dir") >= 0
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(8)
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: "Directory: " + (root.browsePath || "—")
+                      color: Color.foreground
+                      font.pixelSize: Style.font.bodySmall
+                      elide: Text.ElideMiddle
+                    }
+                    Button {
+                      text: "Up"
+                      enabled: !blocksProcess.running
+                        && root.browsePath !== ""
+                        && root.browsePath !== "/"
+                      onClicked: root.browseUp()
+                    }
+                    Button {
+                      text: "Reload"
+                      enabled: !blocksProcess.running
+                      onClicked: root.browseDir(root.browsePath)
+                    }
+                  }
+                  Text {
+                    Layout.fillWidth: true
+                    visible: root.browseListing
+                      && root.browseListing.truncated === true
+                    text: "listing truncated by the server"
+                    color: Qt.darker(Color.foreground, 1.5)
+                    font.pixelSize: Style.font.caption
+                  }
+                  Repeater {
+                    model: root.browseListing
+                      ? (root.browseListing.entries || []) : []
+                    delegate: Button {
+                      required property var modelData
+                      Layout.fillWidth: true
+                      text: String(modelData.name || "")
+                        + (modelData.is_dir === true ? "/" : "")
+                      onClicked: root.browseDir(
+                        (root.browsePath === "/"
+                          ? "" : root.browsePath)
+                        + "/" + String(modelData.name || ""))
+                    }
+                  }
+                }
+
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+                  visible: root.inspectEntry !== null
+                    && root.inspectEntry.placed === false
+
+                  Text {
+                    Layout.fillWidth: true
+                    text: "This block is detached. Place it beside:"
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                  Repeater {
+                    model: {
+                      var out = []
+                      var all = root.allBlocks
+                      for (var i = 0; i < all.length; i++)
+                        if (all[i].placed
+                            && all[i].sessionId === root.inspectSessionId)
+                          out.push(all[i])
+                      return out
+                    }
+                    delegate: Button {
+                      required property var modelData
+                      Layout.fillWidth: true
+                      text: "beside " + (modelData.blockLabel || "(unnamed)")
+                      enabled: !actProcess.running
+                      onClicked: root.placeInspected(modelData.blockId)
+                    }
+                  }
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.methodNote !== ""
+                  text: root.methodNote
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  font.family: "monospace"
+                  wrapMode: Text.Wrap
                 }
               }
             }

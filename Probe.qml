@@ -91,6 +91,10 @@ Item {
     ? server.whoami : null
   readonly property var sessions: status && status.sessions
     ? status.sessions : []
+  readonly property var creators: status && status.creators
+    ? status.creators : []
+  readonly property var transport: status && status.transport
+    ? status.transport : null
   readonly property var board: status && status.board
     ? status.board : []
   readonly property var counts: status && status.counts
