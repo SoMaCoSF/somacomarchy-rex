@@ -1,0 +1,15 @@
+[package]
+name = "rex-bridge"
+version = "0.2.0"
+edition = "2021"
+description = "somacomarchy.rex bridge: speaks the Rex server's rex.control.v1 WebSocket protocol over its unix socket, so the panel's scripts ride the socket instead of shelling to the rex CLI per call."
+license = "Apache-2.0"
+
+# Deliberately dependency-free (std only): the wire protocol is a
+# WebSocket client over a unix stream plus JSON, both small enough
+# to carry in-tree, and a zero-dependency binary builds identically
+# on the VM and on the box with no registry access.
+[dependencies]
+
+[profile.release]
+opt-level = 3
