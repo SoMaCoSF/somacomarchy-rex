@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
 # somacomarchy.rex action verb: the panel's hands.
+# (v0.2.0 spawn verbs: SOM-DOC-11119)
 #
-# Every panel action runs through this script, which shells to the
-# Rex CLI (`rex api call ...`). One JSON object on stdout per call;
-# exit 0 on every handled path (a refusal by the server is a handled
-# path: {"ok": false, "error": ...}); exit 2 only for bad usage.
+# Every panel action runs through this script, over the probe's
+# transport: bin/rex-bridge (the server's own socket protocol)
+# first, the Rex CLI (`rex api call ...`) as fallback on a
+# transport failure. One JSON object on stdout per call; exit 0 on
+# every handled path (a refusal by the server is a handled path:
+# {"ok": false, "error": ...}); exit 2 only for bad usage.
 #
 # Verbs:
 #   rex-act server
@@ -30,6 +33,36 @@
 #       -> {ok, bytes_written}   (terminal.write; text is typed
 #          verbatim — the panel appends "\n" itself when it means
 #          Enter)
+#   rex-act creators
+#       -> {ok, creators}   (block_creator.list, the probe's shape)
+#   rex-act describe-block <session_id> <block_id>
+#       -> {ok, description}   (session.describe_block, verbatim)
+#   rex-act spawn-block <session_id> <flavor> [label] [options-json]
+#       -> {ok, block_id, revision}   (session.new_block: the block
+#          is created DETACHED — running, in no window)
+#   rex-act spawn-window <session_id> <flavor> [label] [options-json]
+#       -> {ok, window_id, block_ids, revision}
+#          (session.new_window with the block as the window layout)
+#   rex-act spawn-split <session_id> <flavor> [label] [options-json]
+#       -> {ok, anchor_id, block_ids, split_ids, revision}
+#          (session.new_split, horizontal, after the anchor)
+#   rex-act place-block <session_id> <block_id> <anchor_block_id>
+#       -> {ok, created_split_id, revision}   (session.move_block)
+#   rex-act block-method <session_id> <block_id> <method> [args-json]
+#       -> {ok, result}   (any method the block's API describes)
+#   rex-act list-dir <session_id> <block_id> [path]
+#       -> {ok, listing}   (the block's list_dir method, files on)
+#   rex-act tunnel-info <session_id> <block_id>
+#       -> {ok, info}      (the block's info method)
+#   rex-act block-state <session_id> <block_id>
+#       -> {ok, state}     (the block's state method)
+#   rex-act data-ticket <session_id> <block_id> [data_ref_id]
+#                       [subprotocol]
+#       -> {ok, ticket, expires_in_ms}   (data.connect)
+#
+# Spawn trailing arguments: the first is the label UNLESS it
+# starts with "{" — then it is the options JSON; two trailing
+# arguments are label then options JSON.
 #
 # DESTRUCTIVE verbs. Panel law (SOM-DOC-11033 H4): destructive
 # actions default to human auth; the panel arms these behind an
@@ -66,6 +99,29 @@ def out(obj, code=0):
 
 def fail(error):
     return out({"ok": False, "error": str(error)})
+
+
+def spawn_tail(rest):
+    """Spawn trailing args -> (label, options|None). The first
+    trailing arg is the label unless it starts with "{" (then it
+    is the options JSON); a second is the options JSON."""
+    label = ""
+    options = None
+    rest = list(rest)
+    if rest and not rest[0].startswith("{"):
+        label = rest.pop(0)
+    if rest:
+        options = json.loads(rest[0])
+    return label, options
+
+
+def spawn_block(flavor, label, options):
+    block = {"flavor": flavor}
+    if label:
+        block["label"] = label
+    if options is not None:
+        block["options"] = options
+    return block
 
 
 def main(argv):
@@ -132,6 +188,86 @@ def main(argv):
                                  {"data": args[2]})
             return out({"ok": True,
                         "bytes_written": reply.get("bytes_written")})
+        if verb == "creators":
+            return out({"ok": True, "creators": _probe.shape_creators(
+                rex_call("block_creator.list"))})
+        if verb == "describe-block" and len(args) == 2:
+            reply = rex_call("session.describe_block",
+                             {"session_id": args[0],
+                              "block_id": args[1]})
+            return out({"ok": True, "description": reply})
+        if verb == "spawn-block" and len(args) >= 2:
+            label, options = spawn_tail(args[2:])
+            payload = {"session_id": args[0], "flavor": args[1]}
+            if label:
+                payload["label"] = label
+            if options is not None:
+                payload["options"] = options
+            reply = rex_call("session.new_block", payload)
+            return out({"ok": True,
+                        "block_id": reply.get("block_id"),
+                        "revision": reply.get("revision")})
+        if verb == "spawn-window" and len(args) >= 2:
+            label, options = spawn_tail(args[2:])
+            payload = {"session_id": args[0],
+                       "layout": {"block": spawn_block(
+                           args[1], label, options)}}
+            if label:
+                payload["window_label"] = label
+            reply = rex_call("session.new_window", payload)
+            return out({"ok": True,
+                        "window_id": reply.get("window_id"),
+                        "block_ids": reply.get("block_ids"),
+                        "revision": reply.get("revision")})
+        if verb == "spawn-split" and len(args) >= 2:
+            label, options = spawn_tail(args[2:])
+            payload = {"session_id": args[0],
+                       "direction": "horizontal", "side": "after",
+                       "layout": {"block": spawn_block(
+                           args[1], label, options)}}
+            reply = rex_call("session.new_split", payload)
+            return out({"ok": True,
+                        "anchor_id": reply.get("anchor_id"),
+                        "block_ids": reply.get("block_ids"),
+                        "split_ids": reply.get("split_ids"),
+                        "revision": reply.get("revision")})
+        if verb == "place-block" and len(args) == 3:
+            reply = rex_call("session.move_block",
+                             {"session_id": args[0],
+                              "block_id": args[1],
+                              "anchor_block_id": args[2],
+                              "direction": "horizontal",
+                              "side": "after"})
+            return out({"ok": True,
+                        "created_split_id":
+                            reply.get("created_split_id"),
+                        "revision": reply.get("revision")})
+        if verb == "block-method" and len(args) >= 3:
+            margs = json.loads(args[3]) if len(args) >= 4 else None
+            reply = block_method(args[0], args[1], args[2], margs)
+            return out({"ok": True, "result": reply})
+        if verb == "list-dir" and len(args) >= 2:
+            margs = {"include_files": True}
+            if len(args) >= 3 and args[2]:
+                margs["path"] = args[2]
+            reply = block_method(args[0], args[1], "list_dir", margs)
+            return out({"ok": True, "listing": reply})
+        if verb == "tunnel-info" and len(args) == 2:
+            reply = block_method(args[0], args[1], "info")
+            return out({"ok": True, "info": reply})
+        if verb == "block-state" and len(args) == 2:
+            reply = block_method(args[0], args[1], "state")
+            return out({"ok": True, "state": reply})
+        if verb == "data-ticket" and len(args) >= 2:
+            payload = {"session_id": args[0], "block_id": args[1],
+                       "data_ref_id": (args[2] if len(args) >= 3
+                                       else "terminal"),
+                       "subprotocol": (args[3] if len(args) >= 4
+                                       else "rex.data.terminal.v1")}
+            reply = rex_call("data.connect", payload)
+            return out({"ok": True,
+                        "ticket": reply.get("ticket"),
+                        "expires_in_ms": reply.get("expires_in_ms")})
         if verb == "destroy-session" and len(args) == 1:
             rex_call("session.destroy", {"session_id": args[0]})
             return out({"ok": True})
