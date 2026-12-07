@@ -81,6 +81,62 @@ REPLIES = {
                            "block_ids": ["block:fake-2"], "revision": 2},
     "session.destroy": {},
     "block.close": {"block_id": BID, "revision": 7},
+    "block_creator.list": {"creators": [
+        {"name": "com.superlogical.terminal", "title": "Terminal",
+         "description": "Shell sessions.",
+         "flavors": [{"flavor": "com.superlogical.terminal.shell",
+                      "title": "Shell",
+                      "description": "A shell.",
+                      "options_schema": {"type": "object",
+                                         "properties": {
+                                             "shell": {"type": "string"},
+                                             "cwd": {"type": "string"}}}}],
+         "api": {"methods": {"write": {}, "format": {}},
+                 "events": {}}},
+        {"name": "com.superlogical.tunnel", "title": "Tunnel",
+         "description": "TCP tunnels.",
+         "flavors": [{"flavor": "com.superlogical.tunnel.dial",
+                      "title": "Dial",
+                      "description": "Dial out.",
+                      "options_schema": {"type": "object",
+                                         "properties": {
+                                             "host": {"type": "string"},
+                                             "port": {"type": "integer"}}}}],
+         "api": {"methods": {"info": {}}, "events": {}}}]},
+    "session.list_blocks": {"blocks": [
+        {"block_id": BID, "label": "shell",
+         "creator_name": "com.superlogical.terminal",
+         "flavor": "com.superlogical.terminal.shell",
+         "host_id": "local", "placement": "placed",
+         "window_id": "window:fake-1"},
+        {"block_id": FSBID, "label": "files",
+         "creator_name": "com.superlogical.fs",
+         "flavor": "com.superlogical.fs.fs",
+         "host_id": "local", "placement": "placed",
+         "window_id": "window:fake-1"},
+        {"block_id": "block:fake-tun", "label": "tun",
+         "creator_name": "com.superlogical.tunnel",
+         "flavor": "com.superlogical.tunnel.listen",
+         "host_id": "local", "placement": "detached"}]},
+    "session.new_block": {"block_id": "block:spawned-1", "revision": 3},
+    "session.new_split": {"anchor_id": BID,
+                          "block_ids": ["block:split-1"],
+                          "split_ids": ["split:1"], "revision": 4},
+    "session.move_block": {"created_split_id": "split:2",
+                           "revision": 5},
+    "session.describe_block": {
+        "api": {"methods": {
+                    "list_dir": {"description": "List a directory."},
+                    "info": {"description": "Tunnel info."}},
+                "events": {}},
+        "actions": [],
+        "block": {"block_id": FSBID,
+                  "creator_name": "com.superlogical.fs",
+                  "flavor": "com.superlogical.fs.fs",
+                  "host_id": "local", "label": "files",
+                  "placement": "placed",
+                  "window_id": "window:fake-1"}},
+    "data.connect": {"ticket": "ticket:fake", "expires_in_ms": 60000},
 }
 
 if method == "block.method":
@@ -100,6 +156,16 @@ if method == "block.method":
                  "foreground": {"pid": 99, "name": "bash"}}
     elif inner == "write":
         reply = {"bytes_written": len(payload["args"]["data"].encode())}
+    elif inner == "list_dir":
+        reply = {"path": payload["args"].get("path", "/home/vector"),
+                 "home": "/home/vector", "status": "ok",
+                 "entries": [{"name": "docs"}, {"name": "notes.txt"}],
+                 "truncated": False}
+    elif inner == "info":
+        reply = {"flavor": "listen", "address": "127.0.0.1:9999",
+                 "connections": []}
+    elif inner == "state":
+        reply = {"generation": 0}
     else:
         sys.stderr.write("fake rex: unknown block method %s" % inner)
         sys.exit(1)
@@ -129,6 +195,15 @@ class BridgeCase(unittest.TestCase):
         self.env["PATH"] = self.fakebin + os.pathsep + self.env["PATH"]
         self.env["FAKE_REX_LOG"] = self.log
         self.env["XDG_STATE_HOME"] = os.path.join(self.tmp.name, "state")
+        # The bridge must never reach a real server from a test:
+        # its socket path points at a nonexistent file in the tmp
+        # dir and autostart is off, so bridge attempts fail fast
+        # and the transport falls back to the fake CLI. The
+        # socket-path tests override REX_SOCKET per test.
+        self.env["REX_SOCKET"] = os.path.join(self.tmp.name,
+                                              "no-server.sock")
+        self.env["REX_NO_AUTOSTART"] = "1"
+        self.env.pop("REX_TRANSPORT", None)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -167,7 +242,8 @@ class TestProbe(BridgeCase):
         counts = data["counts"]
         self.assertEqual(counts["sessions"], 1)
         self.assertEqual(counts["windows"], 1)
-        self.assertEqual(counts["blocks"], 2)
+        # Two placed blocks + the detached tunnel block.
+        self.assertEqual(counts["blocks"], 3)
         self.assertEqual(counts["terminal_blocks"], 1)
         self.assertEqual(counts["blocked"], 1)
         self.assertEqual(counts["working"], 1)
@@ -181,6 +257,26 @@ class TestProbe(BridgeCase):
         self.assertEqual(sess["label"], "fake")
         blocks = sess["windows"][0]["blocks"]
         self.assertEqual(blocks[0]["window_id"], "window:fake-1")
+        detached = sess["detached_blocks"]
+        self.assertEqual(len(detached), 1)
+        self.assertEqual(detached[0]["block_id"], "block:fake-tun")
+        self.assertEqual(detached[0]["creator_name"],
+                         "com.superlogical.tunnel")
+        self.assertIsNone(detached[0]["window_id"])
+        # The enumeration rides the probe too.
+        creators = {c["name"]: c for c in data["creators"]}
+        self.assertEqual(sorted(creators),
+                         ["com.superlogical.terminal",
+                          "com.superlogical.tunnel"])
+        term = creators["com.superlogical.terminal"]
+        self.assertEqual(term["methods"], ["format", "write"])
+        self.assertEqual(term["flavors"][0]["option_keys"],
+                         ["cwd", "shell"])
+        # The CLI fake served everything (the bridge socket is
+        # pointed at a nonexistent path in these tests).
+        self.assertEqual(data["transport"]["mode"], "cli")
+        if os.path.isfile(os.path.join(BIN, "rex-bridge")):
+            self.assertGreater(data["transport"]["fallbacks"], 0)
 
     def test_probe_degrades_when_server_down(self):
         proc = self.run_bin("rex-probe",
@@ -282,14 +378,427 @@ class TestUpdateCheck(BridgeCase):
     def test_newer_upstream_is_available(self):
         up = os.path.join(self.tmp.name, "manifest.json")
         with open(up, "w") as fh:
-            json.dump({"version": "0.2.0"}, fh)
+            json.dump({"version": "0.3.0"}, fh)
         proc = self.run_bin(
             "rex-update-check",
             env_extra={"REX_PLUGIN_RAW_URL": "file://" + up})
         data = json.loads(proc.stdout)
         self.assertEqual(data["state"], "available")
         self.assertEqual(data["components"][0]["current"]["version"],
-                         "0.1.0")
+                         "0.2.0")
+
+
+class TestActSpawn(BridgeCase):
+    """The v0.2.0 spawn/inspect verbs and their payload mapping,
+    graded against the fake CLI's call log."""
+
+    def payload_of(self, method):
+        for call in self.calls():
+            if call[2] == method:
+                return json.loads(call[3]) if len(call) > 3 else {}
+        self.fail("method not called: %s" % method)
+
+    def test_creators_verb(self):
+        proc = self.run_bin("rex-act", "creators")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        names = [c["name"] for c in data["creators"]]
+        self.assertEqual(names, ["com.superlogical.terminal",
+                                 "com.superlogical.tunnel"])
+
+    def test_spawn_block_label_and_options(self):
+        proc = self.run_bin(
+            "rex-act", "spawn-block", "session:fake-1",
+            "com.superlogical.tunnel.dial", "tun1",
+            '{"host": "127.0.0.1", "port": 9}')
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["block_id"], "block:spawned-1")
+        self.assertEqual(
+            self.payload_of("session.new_block"),
+            {"session_id": "session:fake-1",
+             "flavor": "com.superlogical.tunnel.dial",
+             "label": "tun1",
+             "options": {"host": "127.0.0.1", "port": 9}})
+
+    def test_spawn_block_options_without_label(self):
+        proc = self.run_bin(
+            "rex-act", "spawn-block", "session:fake-1",
+            "com.superlogical.tunnel.dial", '{"host": "127.0.0.1"}')
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        payload = self.payload_of("session.new_block")
+        self.assertNotIn("label", payload)
+        self.assertEqual(payload["options"], {"host": "127.0.0.1"})
+
+    def test_spawn_window_and_split_payloads(self):
+        proc = self.run_bin(
+            "rex-act", "spawn-window", "session:fake-1",
+            "com.superlogical.fs.fs", "files2", '{"working_dir": "/tmp"}')
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["window_id"], "window:fake-2")
+        payload = self.payload_of("session.new_window")
+        self.assertEqual(payload["window_label"], "files2")
+        self.assertEqual(payload["layout"]["block"],
+                         {"flavor": "com.superlogical.fs.fs",
+                          "label": "files2",
+                          "options": {"working_dir": "/tmp"}})
+
+        proc = self.run_bin(
+            "rex-act", "spawn-split", "session:fake-1",
+            "com.superlogical.terminal.shell")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["block_ids"], ["block:split-1"])
+        payload = self.payload_of("session.new_split")
+        self.assertEqual(payload["direction"], "horizontal")
+        self.assertEqual(payload["side"], "after")
+        self.assertEqual(payload["layout"]["block"],
+                         {"flavor": "com.superlogical.terminal.shell"})
+
+    def test_place_describe_browse_info_state_ticket(self):
+        proc = self.run_bin("rex-act", "place-block", "session:fake-1",
+                            "block:fake-tun", "block:fake-term")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["created_split_id"], "split:2")
+        self.assertEqual(
+            self.payload_of("session.move_block"),
+            {"session_id": "session:fake-1",
+             "block_id": "block:fake-tun",
+             "anchor_block_id": "block:fake-term",
+             "direction": "horizontal", "side": "after"})
+
+        proc = self.run_bin("rex-act", "describe-block",
+                            "session:fake-1", "block:fake-fs")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertIn("list_dir",
+                      data["description"]["api"]["methods"])
+
+        proc = self.run_bin("rex-act", "list-dir", "session:fake-1",
+                            "block:fake-term", "/home/vector/docs")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["listing"]["path"], "/home/vector/docs")
+        bm = [c for c in self.calls() if c[2] == "block.method"]
+        inner = json.loads(bm[-1][3])
+        self.assertEqual(inner["method"], "list_dir")
+        self.assertEqual(inner["args"],
+                         {"include_files": True,
+                          "path": "/home/vector/docs"})
+
+        proc = self.run_bin("rex-act", "tunnel-info",
+                            "session:fake-1", "block:fake-tun")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["info"]["address"], "127.0.0.1:9999")
+
+        proc = self.run_bin("rex-act", "block-state",
+                            "session:fake-1", "block:fake-fs")
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["state"], {"generation": 0})
+
+        proc = self.run_bin("rex-act", "data-ticket",
+                            "session:fake-1", "block:fake-term")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["ticket"], "ticket:fake")
+        self.assertEqual(
+            self.payload_of("data.connect"),
+            {"session_id": "session:fake-1",
+             "block_id": "block:fake-term",
+             "data_ref_id": "terminal",
+             "subprotocol": "rex.data.terminal.v1"})
+
+
+# ----------------------------------------------------------------
+# A fake Rex server on a unix socket: the real wire protocol
+# (rex.control.v1 WebSocket) with canned replies, so the suite
+# grades the bridge path end to end — the compiled bin/rex-bridge
+# binary included — without a live server.
+
+import base64
+import hashlib
+import socket
+import struct
+import threading
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def _ws_accept(key):
+    digest = hashlib.sha1((key + WS_GUID).encode()).digest()
+    return base64.b64encode(digest).decode()
+
+
+def _ws_read_frame(conn):
+    def readn(n):
+        buf = b""
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("closed")
+            buf += chunk
+        return buf
+    hdr = readn(2)
+    opcode = hdr[0] & 0x0F
+    masked = hdr[1] & 0x80
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", readn(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", readn(8))[0]
+    mask = readn(4) if masked else b""
+    payload = bytearray(readn(length))
+    if masked:
+        for i in range(length):
+            payload[i] ^= mask[i % 4]
+    return opcode, bytes(payload)
+
+
+def _ws_send_frame(conn, payload):
+    data = payload.encode()
+    if len(data) < 126:
+        hdr = struct.pack("BB", 0x81, len(data))
+    elif len(data) < 65536:
+        hdr = struct.pack(">BBH", 0x81, 126, len(data))
+    else:
+        hdr = struct.pack(">BBQ", 0x81, 127, len(data))
+    conn.sendall(hdr + data)
+
+
+class FakeWsServer:
+    REPLIES = {
+        "server.version": {"rex_version": "1.0.1",
+                           "platform": "linux_amd64",
+                           "commit": "fd6318a2",
+                           "built_at": "2026-12-03", "dirty": False,
+                           "api_revision": 31},
+        "server.status": {"pid": 4242, "session_count": 1,
+                          "api_revision": 31},
+        "server.whoami": {"account": "vector",
+                          "principal": {"kind": "peer", "uid": 1000}},
+        "session.list": {"sessions": [
+            {"session_id": "session:fake-1", "label": "fake"}]},
+        "session.view": {
+            "session_id": "session:fake-1", "label": "fake",
+            "active_window_id": "window:fake-1",
+            "windows": [{"window_id": "window:fake-1",
+                         "label": "main",
+                         "focused_block_id": "block:fake-term",
+                         "layers": [{"layer_id": "layer:fake-1",
+                                     "kind": "tiled",
+                                     "blocks": [
+                                         {"block_id": "block:fake-term",
+                                          "label": "shell",
+                                          "creator_name":
+                                              "com.superlogical.terminal",
+                                          "flavor":
+                                              "com.superlogical.terminal.shell"}]}]}]},
+        "session.list_blocks": {"blocks": [
+            {"block_id": "block:fake-term", "label": "shell",
+             "creator_name": "com.superlogical.terminal",
+             "flavor": "com.superlogical.terminal.shell",
+             "host_id": "local", "placement": "placed",
+             "window_id": "window:fake-1"},
+            {"block_id": "block:fake-tun", "label": "tun",
+             "creator_name": "com.superlogical.tunnel",
+             "flavor": "com.superlogical.tunnel.listen",
+             "host_id": "local", "placement": "detached"}]},
+        "block_creator.list": {"creators": [
+            {"name": "com.superlogical.terminal", "title": "Terminal",
+             "description": "Shell sessions.",
+             "flavors": [{"flavor": "com.superlogical.terminal.shell",
+                          "title": "Shell", "description": "A shell.",
+                          "options_schema": {
+                              "type": "object",
+                              "properties": {
+                                  "shell": {"type": "string"}}}}],
+             "api": {"methods": {"write": {}, "format": {}},
+                     "events": {}}}]},
+        "session.new_block": {"block_id": "block:spawned-1",
+                              "revision": 3},
+    }
+
+    def __init__(self, sock_path):
+        self.sock_path = sock_path
+        self.requests = []  # (method, payload) in arrival order
+        self._lock = threading.Lock()
+        self._listener = socket.socket(socket.AF_UNIX,
+                                       socket.SOCK_STREAM)
+        self._listener.bind(sock_path)
+        self._listener.listen(16)
+        self._thread = threading.Thread(target=self._serve,
+                                        daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,),
+                             daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                head += chunk
+            key = ""
+            for line in head.decode("utf-8", "replace").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            conn.sendall((
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                "Sec-WebSocket-Accept: %s\r\n"
+                "Sec-WebSocket-Protocol: rex.control.v1\r\n\r\n"
+                % _ws_accept(key)).encode())
+            attached = False
+            while True:
+                opcode, payload = _ws_read_frame(conn)
+                if opcode == 0x8:
+                    return
+                msg = json.loads(payload.decode())
+                if msg.get("type") == "hello":
+                    _ws_send_frame(conn, json.dumps({
+                        "type": "welcome",
+                        "protocol": "rex.control.v1",
+                        "limits": {"max_message_bytes": 1048576},
+                        "client": {"id": "client:fake-1",
+                                   "reconnect_token": "tok"},
+                        "api_revision": 31,
+                        "api_server_revision": 31}))
+                    continue
+                if msg.get("type") != "request":
+                    continue
+                method = msg.get("method")
+                args = msg.get("payload") or {}
+                with self._lock:
+                    self.requests.append((method, args))
+                if method == "session.attach":
+                    attached = True
+                    reply = {"client_id": "client:fake-1",
+                             "view": {"session_id":
+                                      args.get("session_id"),
+                                      "windows": []}}
+                elif method == "session.view" and not attached:
+                    _ws_send_frame(conn, json.dumps({
+                        "type": "response", "id": msg.get("id"),
+                        "error": {"code": "conflict",
+                                  "message": "stream is not attached",
+                                  "status": 409}}))
+                    continue
+                elif method == "block.method":
+                    inner = args.get("method")
+                    if inner == "program_status":
+                        reply = {"records": []}
+                    else:
+                        reply = {}
+                elif method in self.REPLIES:
+                    reply = self.REPLIES[method]
+                else:
+                    _ws_send_frame(conn, json.dumps({
+                        "type": "response", "id": msg.get("id"),
+                        "error": {"code": "method_not_found",
+                                  "message": "no handler",
+                                  "status": 404}}))
+                    continue
+                _ws_send_frame(conn, json.dumps({
+                    "type": "response", "id": msg.get("id"),
+                    "seq": 0, "payload": reply}))
+        except (ConnectionError, OSError, ValueError):
+            return
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def methods(self):
+        with self._lock:
+            return [m for m, _ in self.requests]
+
+    def payload_of(self, method):
+        with self._lock:
+            for m, payload in self.requests:
+                if m == method:
+                    return payload
+        return None
+
+    def close(self):
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+
+
+@unittest.skipUnless(os.path.isfile(os.path.join(BIN, "rex-bridge")),
+                     "bin/rex-bridge not built (cargo build in "
+                     "bridge/, copy to bin/) — socket-path tests skip")
+class TestBridgeSocket(BridgeCase):
+    def setUp(self):
+        super().setUp()
+        self.sock = os.path.join(self.tmp.name, "server.sock")
+        self.server = FakeWsServer(self.sock)
+        self.bridge_env = {"REX_SOCKET": self.sock,
+                           "REX_TRANSPORT": "bridge"}
+
+    def tearDown(self):
+        self.server.close()
+        super().tearDown()
+
+    def test_probe_rides_the_socket(self):
+        proc = self.run_bin("rex-probe", env_extra=self.bridge_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["server"]["state"], "up")
+        self.assertEqual(data["transport"]["mode"], "bridge")
+        self.assertEqual(data["transport"]["fallbacks"], 0)
+        # The CLI fake was never invoked: every call rode the
+        # socket, and session.view was preceded by an attach.
+        self.assertEqual(self.calls(), [])
+        methods = self.server.methods()
+        self.assertIn("block_creator.list", methods)
+        self.assertLess(methods.index("session.attach"),
+                        methods.index("session.view"))
+        sess = data["sessions"][0]
+        self.assertEqual([b["block_id"] for b in sess["detached_blocks"]],
+                         ["block:fake-tun"])
+        creators = data["creators"]
+        self.assertEqual(creators[0]["name"],
+                         "com.superlogical.terminal")
+        self.assertEqual(creators[0]["flavors"][0]["option_keys"],
+                         ["shell"])
+
+    def test_spawn_over_the_socket(self):
+        proc = self.run_bin(
+            "rex-act", "spawn-block", "session:fake-1",
+            "com.superlogical.terminal.shell", "ws-shell",
+            env_extra=self.bridge_env)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["block_id"], "block:spawned-1")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(
+            self.server.payload_of("session.new_block"),
+            {"session_id": "session:fake-1",
+             "flavor": "com.superlogical.terminal.shell",
+             "label": "ws-shell"})
+
+    def test_bridge_binary_refuses_server_stop(self):
+        proc = subprocess.run(
+            [os.path.join(BIN, "rex-bridge"), "call", "server.stop"],
+            capture_output=True, text=True, env=self.env, timeout=30)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertIn("refused", data["error"])
+        self.assertEqual(self.server.methods(), [])
 
 
 if __name__ == "__main__":
