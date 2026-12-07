@@ -1005,7 +1005,7 @@ Item {
                       height: 10
                       radius: 5
                       color: root.maroon
-                      anchors.verticalCenter: parent.verticalCenter
+                      Layout.alignment: Qt.AlignVCenter
                     }
                     Button {
                       text: root.armed("destroy-session",
@@ -1179,7 +1179,7 @@ Item {
                 height: 10
                 radius: 5
                 color: root.maroon
-                anchors.verticalCenter: parent.verticalCenter
+                Layout.alignment: Qt.AlignVCenter
               }
               Button {
                 text: root.armed("close-block", root.selectedSessionId,
