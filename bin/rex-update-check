@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex update check, per the fleet UPDATE contract
+# (SOM-DOC-11016, ~/workspace/omarchy-plugin/UPDATE-CONTRACT.md).
+#
+# Read-only. Prints one JSON object; every failure degrades to a
+# typed state with a reason, never a crash and never a false
+# verdict. One component:
+#
+#   plugin  this plugin's manifest version vs the plugin repo's
+#           published manifest (raw fetch primary). The intended
+#           repo is SoMaCoSF/somacomarchy-rex; until it exists the
+#           honest verdict is "unknown" with that reason — the
+#           contract's pre-publication state (the conversation and
+#           imbuuid-mem plugins carry the same posture).
+#
+# Versions compare as versions (numeric dotted compare); string
+# inequality is not a compare. A local build ahead of the
+# published one is state "ahead", not an update offer.
+#
+# The upstream manifest URL can be overridden for testing:
+# REX_PLUGIN_RAW_URL.
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime
+
+PLUGIN_ID = "somacomarchy.rex"
+REPO = "SoMaCoSF/somacomarchy-rex"
+DEFAULT_RAW_URL = ("https://raw.githubusercontent.com/"
+                   "SoMaCoSF/somacomarchy-rex/main/manifest.json")
+
+
+def version_key(text):
+    parts = []
+    for piece in str(text or "0").split("."):
+        digits = ""
+        for ch in piece:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    return parts
+
+
+def compare(a, b):
+    ka, kb = version_key(a), version_key(b)
+    width = max(len(ka), len(kb))
+    ka += [0] * (width - len(ka))
+    kb += [0] * (width - len(kb))
+    if ka < kb:
+        return "available"
+    if ka > kb:
+        return "ahead"
+    return "current"
+
+
+def local_version():
+    here = os.path.dirname(os.path.abspath(__file__))
+    manifest = os.path.join(os.path.dirname(here), "manifest.json")
+    try:
+        with open(manifest) as fh:
+            return json.load(fh).get("version") or ""
+    except Exception:
+        return ""
+
+
+def main():
+    current = local_version()
+    component = {
+        "name": "plugin",
+        "current": {"version": current, "pin": None},
+        "upstream": {"version": None, "pin": None,
+                     "source": "manifest", "graded": "primary"},
+        "checked": False,
+        "state": "unknown",
+        "reason": None,
+    }
+    url = os.environ.get("REX_PLUGIN_RAW_URL") or DEFAULT_RAW_URL
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "somacomarchy-rex-update-check"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            upstream = json.load(resp)
+        up_version = upstream.get("version") or ""
+        component["upstream"]["version"] = up_version
+        component["checked"] = True
+        component["state"] = compare(current, up_version)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            component["reason"] = (
+                "plugin repo not published yet: %s does not exist, "
+                "so there is no published build to compare against"
+                % REPO)
+        else:
+            component["reason"] = "upstream manifest fetch: HTTP %s" \
+                % exc.code
+    except Exception as exc:
+        component["reason"] = "upstream manifest fetch failed: %s" % exc
+    result = {
+        "contract": 1,
+        "pluginId": PLUGIN_ID,
+        "checkedAt": datetime.now().astimezone().isoformat(
+            timespec="seconds"),
+        "state": component["state"],
+        "components": [component],
+    }
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

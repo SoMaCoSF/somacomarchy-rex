@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex UI state verb: the panel's own persisted state.
+#
+# Panel law (SOM-DOC-11033 B3/B5): every setting is a panel control
+# persisted by the panel's own state verb — no panel ever asks the
+# user to edit a file — and the panel reopens as it was left. This
+# verb is that store: a single JSON object at
+#
+#   ${XDG_STATE_HOME:-~/.local/state}/omarchy/rex/ui-state.json
+#
+# Usage:
+#   rex-state get           -> the whole state object ({} if none)
+#   rex-state set KEY VALUE -> the updated state object
+#
+# Keys the panel uses: activeTab, termSession, termBlock.
+# One JSON object on stdout; exit 0 on every handled path.
+
+import json
+import os
+import sys
+
+
+def state_path():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "omarchy", "rex", "ui-state.json")
+
+
+def load():
+    try:
+        with open(state_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save(data):
+    path = state_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "get":
+        print(json.dumps(load()))
+        return 0
+    if len(argv) == 4 and argv[1] == "set":
+        data = load()
+        data[argv[2]] = argv[3]
+        save(data)
+        print(json.dumps(data))
+        return 0
+    print(json.dumps({"ok": False,
+                      "error": "usage: rex-state get | set KEY VALUE"}))
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

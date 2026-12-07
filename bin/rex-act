@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex action verb: the panel's hands.
+#
+# Every panel action runs through this script, which shells to the
+# Rex CLI (`rex api call ...`). One JSON object on stdout per call;
+# exit 0 on every handled path (a refusal by the server is a handled
+# path: {"ok": false, "error": ...}); exit 2 only for bad usage.
+#
+# Verbs:
+#   rex-act server
+#       -> {ok, version, status, whoami}
+#   rex-act sessions
+#       -> {ok, sessions}   (the probe's session shape)
+#   rex-act board
+#       -> {ok, board, counts}
+#   rex-act screen <session_id> <block_id>
+#       -> {ok, content}    (terminal.format, text, trimmed)
+#   rex-act procs <session_id> <block_id>
+#       -> {ok, process}    (terminal.process reply, verbatim)
+#   rex-act status <session_id> <block_id>
+#       -> {ok, records}    (terminal.program_status records)
+#   rex-act create-session [label]
+#       -> {ok, session_id, initial_windows}
+#          Creates the session with one window holding one terminal
+#          block — a session the panel can immediately open.
+#   rex-act new-window <session_id> [label]
+#       -> {ok, window_id, block_ids, revision}
+#   rex-act write <session_id> <block_id> <text>
+#       -> {ok, bytes_written}   (terminal.write; text is typed
+#          verbatim — the panel appends "\n" itself when it means
+#          Enter)
+#
+# DESTRUCTIVE verbs. Panel law (SOM-DOC-11033 H4): destructive
+# actions default to human auth; the panel arms these behind an
+# explicit two-tap confirm and never calls them otherwise.
+# server.stop is NOT a verb here and never will be in this panel.
+#
+#   rex-act destroy-session <session_id>
+#       -> {ok}             (session.destroy)
+#   rex-act close-block <session_id> <block_id>
+#       -> {ok, block_id, revision}   (block.close)
+
+import json
+import subprocess
+import sys
+
+# The shaping code is shared with bin/rex-probe by import from this
+# script's own directory — one data path, two entry points.
+import importlib.util
+from importlib.machinery import SourceFileLoader
+_here = __file__.rsplit("/", 1)[0]
+_spec = importlib.util.spec_from_loader(
+    "rex_probe", SourceFileLoader("rex_probe", _here + "/rex-probe"))
+_probe = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_probe)
+
+rex_call = _probe.rex_call
+block_method = _probe.block_method
+
+
+def out(obj, code=0):
+    print(json.dumps(obj))
+    return code
+
+
+def fail(error):
+    return out({"ok": False, "error": str(error)})
+
+
+def main(argv):
+    if len(argv) < 2:
+        return out({"ok": False,
+                    "error": "usage: rex-act <verb> [args...]"}, 2)
+    verb = argv[1]
+    args = argv[2:]
+    try:
+        if verb == "server":
+            return out({"ok": True,
+                        "version": rex_call("server.version"),
+                        "status": rex_call("server.status"),
+                        "whoami": rex_call("server.whoami")})
+        if verb == "sessions":
+            listing = rex_call("session.list")
+            return out({"ok": True, "sessions":
+                        _probe.shape_sessions(listing.get("sessions"))})
+        if verb == "board":
+            listing = rex_call("session.list")
+            sessions = _probe.shape_sessions(listing.get("sessions"))
+            return out({"ok": True,
+                        "board": _probe.build_board(sessions)})
+        if verb == "screen" and len(args) == 2:
+            reply = block_method(args[0], args[1], "format",
+                                 {"format": "text", "trim": True})
+            return out({"ok": True,
+                        "content": reply.get("content", ""),
+                        "id": reply.get("id")})
+        if verb == "procs" and len(args) == 2:
+            reply = block_method(args[0], args[1], "process")
+            return out({"ok": True, "process": reply})
+        if verb == "status" and len(args) == 2:
+            reply = block_method(args[0], args[1], "program_status")
+            return out({"ok": True,
+                        "records": reply.get("records") or []})
+        if verb == "create-session":
+            label = args[0] if args else ""
+            payload = {"initial_windows": [{
+                "window_label": "main",
+                "layout": {"block": {
+                    "flavor": "com.superlogical.terminal.shell"}}}]}
+            if label:
+                payload["label"] = label
+            reply = rex_call("session.create", payload)
+            return out({"ok": True,
+                        "session_id": reply.get("session_id"),
+                        "initial_windows":
+                            reply.get("initial_windows")})
+        if verb == "new-window" and len(args) >= 1:
+            payload = {"session_id": args[0],
+                       "layout": {"block": {
+                           "flavor":
+                               "com.superlogical.terminal.shell"}}}
+            if len(args) >= 2 and args[1]:
+                payload["window_label"] = args[1]
+            reply = rex_call("session.new_window", payload)
+            return out({"ok": True,
+                        "window_id": reply.get("window_id"),
+                        "block_ids": reply.get("block_ids"),
+                        "revision": reply.get("revision")})
+        if verb == "write" and len(args) == 3:
+            reply = block_method(args[0], args[1], "write",
+                                 {"data": args[2]})
+            return out({"ok": True,
+                        "bytes_written": reply.get("bytes_written")})
+        if verb == "destroy-session" and len(args) == 1:
+            rex_call("session.destroy", {"session_id": args[0]})
+            return out({"ok": True})
+        if verb == "close-block" and len(args) == 2:
+            reply = rex_call("block.close",
+                             {"session_id": args[0],
+                              "block_id": args[1]})
+            return out({"ok": True,
+                        "block_id": reply.get("block_id"),
+                        "revision": reply.get("revision")})
+    except Exception as exc:
+        return fail(exc)
+    return out({"ok": False,
+                "error": "unknown verb or bad arguments: %s" % verb}, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

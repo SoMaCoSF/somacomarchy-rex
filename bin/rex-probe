@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex probe: print ONE JSON status object for the plugin.
+#
+# Everything the QML surfaces know about the Rex server comes from
+# this script (the fleet probe contract: one JSON object on stdout,
+# exit 0 on every handled path, failures are fields in the JSON —
+# never a crash, never a silent or false state).
+#
+# The probe shells to the Rex CLI (`rex api call ...`) — the same
+# data path the panel's actions use (bin/rex-act). It reads:
+#
+#   server.version / server.status / server.whoami
+#   session.list + session.view per session
+#   block.method program_status per terminal block (the board)
+#
+# Contract (fixed; the panel codes against exactly this):
+#
+#   {"contract": 1,
+#    "checked_at": iso8601 str,
+#    "server": {"state": "up"|"down"|"missing",
+#               "error": str|null,
+#               "version": {...}|null,     # server.version reply
+#               "status": {...}|null,      # server.status reply
+#               "whoami": {...}|null},     # server.whoami reply
+#    "sessions": [{"session_id": str, "label": str,
+#                  "active_window_id": str|null,
+#                  "windows": [{"window_id": str, "label": str,
+#                               "focused_block_id": str|null,
+#                               "blocks": [{"block_id": str,
+#                                           "label": str,
+#                                           "creator_name": str,
+#                                           "flavor": str,
+#                                           "window_id": str}]}]}],
+#    "board": [{"session_id": str, "session_label": str,
+#               "block_id": str, "block_label": str,
+#               "state": "blocked"|"error"|"working"|"done"|"idle"|"none",
+#               "kind": str|null, "app": str|null,
+#               "title": str|null, "msg": str|null,
+#               "progress": int|null, "updated_at": str|null,
+#               "status_error": str|null}],
+#    "counts": {"sessions": int, "windows": int, "blocks": int,
+#               "terminal_blocks": int, "blocked": int, "working": int}}
+#
+# The board holds one entry per OSC 7501 record per terminal block,
+# plus one "none" entry per terminal block that has reported no
+# record. It is sorted blocked first, then error, working, done,
+# idle, none — the STATUS tab renders it in this order.
+#
+# A field the probe could not read stays null; the surfaces say so.
+
+import json
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+
+REX = shutil.which("rex") or "/usr/bin/rex"
+TERMINAL_CREATOR = "com.superlogical.terminal"
+STATE_ORDER = {"blocked": 0, "error": 1, "working": 2,
+               "done": 3, "idle": 4, "none": 5}
+
+
+def rex_call(method, args=None, timeout=20):
+    cmd = [REX, "api", "call", method]
+    if args is not None:
+        cmd.append(json.dumps(args))
+    proc = subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=timeout)
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or out
+                            or "rex call failed").strip())
+    return json.loads(out) if out else {}
+
+
+def block_method(session_id, block_id, method, args=None):
+    return rex_call("block.method", {
+        "session_id": session_id, "block_id": block_id,
+        "method": method, "args": args or {}})
+
+
+def shape_sessions(raw_sessions):
+    """session.list + session.view -> the probe's session shape."""
+    sessions = []
+    for entry in raw_sessions or []:
+        sid = entry.get("session_id")
+        view = rex_call("session.view", {"session_id": sid})
+        windows = []
+        for win in view.get("windows") or []:
+            blocks = []
+            for layer in win.get("layers") or []:
+                for blk in layer.get("blocks") or []:
+                    blocks.append({
+                        "block_id": blk.get("block_id"),
+                        "label": blk.get("label") or "",
+                        "creator_name": blk.get("creator_name") or "",
+                        "flavor": blk.get("flavor") or "",
+                        "window_id": win.get("window_id"),
+                    })
+            windows.append({
+                "window_id": win.get("window_id"),
+                "label": win.get("label") or "",
+                "focused_block_id": win.get("focused_block_id"),
+                "active": win.get("window_id") == view.get("active_window_id"),
+                "blocks": blocks,
+            })
+        sessions.append({
+            "session_id": sid,
+            "label": view.get("label") or entry.get("label") or "",
+            "active_window_id": view.get("active_window_id"),
+            "windows": windows,
+        })
+    return sessions
+
+
+def build_board(sessions):
+    """One entry per OSC 7501 record per terminal block (+ a 'none'
+    entry per silent block), sorted blocked first."""
+    board = []
+    for sess in sessions:
+        for win in sess["windows"]:
+            for blk in win["blocks"]:
+                if blk["creator_name"] != TERMINAL_CREATOR:
+                    continue
+                base = {"session_id": sess["session_id"],
+                        "session_label": sess["label"],
+                        "block_id": blk["block_id"],
+                        "block_label": blk["label"]}
+                try:
+                    reply = block_method(sess["session_id"],
+                                         blk["block_id"],
+                                         "program_status")
+                    records = reply.get("records") or []
+                    err = None
+                except Exception as exc:  # per-block degrade
+                    records, err = [], str(exc)
+                if not records:
+                    entry = dict(base)
+                    entry.update({
+                        "state": "none", "kind": None, "app": None,
+                        "title": None, "msg": None, "progress": None,
+                        "updated_at": None, "status_error": err})
+                    board.append(entry)
+                for rec in records:
+                    entry = dict(base)
+                    entry.update({
+                        "state": rec.get("state") or "idle",
+                        "kind": rec.get("kind"),
+                        "app": rec.get("effective_app")
+                               or rec.get("app"),
+                        "title": rec.get("title"),
+                        "msg": rec.get("msg"),
+                        "progress": rec.get("progress"),
+                        "updated_at": rec.get("updated_at"),
+                        "status_error": None})
+                    board.append(entry)
+    board.sort(key=lambda e: STATE_ORDER.get(e["state"], 5))
+    return board
+
+
+def empty_counts():
+    return {"sessions": 0, "windows": 0, "blocks": 0,
+            "terminal_blocks": 0, "blocked": 0, "working": 0}
+
+
+def main():
+    result = {
+        "contract": 1,
+        "checked_at": datetime.now().astimezone().isoformat(
+            timespec="seconds"),
+        "server": {"state": "missing", "error": None,
+                   "version": None, "status": None, "whoami": None},
+        "sessions": [],
+        "board": [],
+        "counts": empty_counts(),
+    }
+    if shutil.which("rex") is None and not _rex_exists():
+        result["server"]["error"] = "rex binary not found on PATH"
+        print(json.dumps(result))
+        return 0
+    try:
+        version = rex_call("server.version")
+    except Exception as exc:
+        result["server"]["state"] = "down"
+        result["server"]["error"] = str(exc)
+        print(json.dumps(result))
+        return 0
+    server = result["server"]
+    server["state"] = "up"
+    server["version"] = version
+    for key, method in (("status", "server.status"),
+                        ("whoami", "server.whoami")):
+        try:
+            server[key] = rex_call(method)
+        except Exception as exc:
+            server[key] = None
+            if server["error"] is None:
+                server["error"] = "%s: %s" % (method, exc)
+    try:
+        listing = rex_call("session.list")
+        sessions = shape_sessions(listing.get("sessions"))
+        result["sessions"] = sessions
+        result["board"] = build_board(sessions)
+        counts = empty_counts()
+        counts["sessions"] = len(sessions)
+        for sess in sessions:
+            counts["windows"] += len(sess["windows"])
+            for win in sess["windows"]:
+                counts["blocks"] += len(win["blocks"])
+                counts["terminal_blocks"] += sum(
+                    1 for b in win["blocks"]
+                    if b["creator_name"] == TERMINAL_CREATOR)
+        counts["blocked"] = sum(1 for e in result["board"]
+                                if e["state"] == "blocked")
+        counts["working"] = sum(1 for e in result["board"]
+                                if e["state"] == "working")
+        result["counts"] = counts
+    except Exception as exc:
+        if server["error"] is None:
+            server["error"] = "session read: %s" % exc
+    print(json.dumps(result))
+    return 0
+
+
+def _rex_exists():
+    import os
+    return os.path.isfile(REX) and os.access(REX, os.X_OK)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

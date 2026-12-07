@@ -1,0 +1,125 @@
+#!/bin/bash
+# Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex plugin self-update: the fleet UPDATE contract's
+# apply verb (SOM-DOC-11016). The Update button in the panel does
+# ALL of it, end to end — no terminal steps:
+#
+#   1. snapshot  copy the installed plugin dir into the state
+#      dir's backups/ — NEVER inside ~/.config/omarchy/plugins
+#      (a backup there is a second manifest with the same id and
+#      breaks `omarchy plugin add`; device receipt 2026-12-02).
+#   2. fetch     `omarchy plugin update` where the shell owns the
+#      checkout; `git pull --ff-only` where the plugin dir is a
+#      git checkout. The intended repo is
+#      SoMaCoSF/somacomarchy-rex; until it is published, fetch has
+#      no source and the apply refuses here, by name.
+#   3. install   this plugin has no engine and no installer step;
+#      the pulled tree is the whole product. (Named, not skipped
+#      silently.)
+#   4. restart   a detached shell restart, after the verdict
+#      prints (the panel dies with the shell and is re-summoned).
+#   5. verdict   exactly one "verdict: ..." line, printed last.
+#
+# Full log at logs/plugin-update.log under the state dir. Exit 0 on
+# every handled path. Idempotent; refuses to run concurrently with
+# itself (pidfile).
+#
+# Usage: rex-plugin-update
+
+set -u
+
+plugin_id="somacomarchy.rex"
+plugin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/rex"
+log_dir="$state_dir/logs"
+log_file="$log_dir/plugin-update.log"
+run_pid_file="$state_dir/plugin-update.pid"
+
+mkdir -p "$log_dir"
+
+say() {
+  echo "rex-plugin-update: $1"
+}
+
+verdict() {
+  echo "verdict: $1"
+}
+
+log_line() {
+  echo "$(date -Is) $1" >> "$log_file"
+}
+
+version_of() {
+  python3 -c "import json;print(json.load(open('$plugin_dir/manifest.json')).get('version',''))" 2>/dev/null || echo ''
+}
+
+# Concurrency guard: a live pidfile refuses a second apply.
+if [[ -f "$run_pid_file" ]]; then
+  old_pid="$(cat "$run_pid_file" 2>/dev/null || echo '')"
+  if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+    say "another apply is already running (pid $old_pid)"
+    verdict "failed at step guard: another apply is already running (pid $old_pid)"
+    exit 0
+  fi
+fi
+echo $$ > "$run_pid_file"
+trap 'rm -f "$run_pid_file"' EXIT
+
+from_version="$(version_of)"
+log_line "apply start: installed $from_version at $plugin_dir"
+
+# --- step 1: snapshot -------------------------------------------------
+stamp="$(date +%Y%m%d-%H%M%S)"
+backup_dir="$state_dir/backups/$stamp"
+mkdir -p "$backup_dir"
+if ! cp -a "$plugin_dir" "$backup_dir/plugin"; then
+  verdict "failed at step snapshot: could not copy $plugin_dir to $backup_dir"
+  log_line "apply failed at snapshot"
+  exit 0
+fi
+say "snapshot: $backup_dir/plugin"
+log_line "snapshot: $backup_dir/plugin"
+
+# --- step 2: fetch ----------------------------------------------------
+fetched=0
+if [[ -d "$plugin_dir/.git" ]] && git -C "$plugin_dir" remote get-url origin >/dev/null 2>&1; then
+  if git -C "$plugin_dir" pull --ff-only >>"$log_file" 2>&1; then
+    fetched=1
+    say "fetch: git pull --ff-only"
+  else
+    verdict "failed at step fetch: git pull --ff-only failed (see $log_file)"
+    log_line "apply failed at fetch (git pull)"
+    exit 0
+  fi
+elif command -v omarchy >/dev/null 2>&1; then
+  if omarchy plugin update "$plugin_id" >>"$log_file" 2>&1; then
+    fetched=1
+    say "fetch: omarchy plugin update"
+  else
+    verdict "failed at step fetch: omarchy plugin update failed — the plugin repo (SoMaCoSF/somacomarchy-rex) is not published yet, so there is nothing to pull (see $log_file)"
+    log_line "apply failed at fetch (omarchy plugin update)"
+    exit 0
+  fi
+else
+  verdict "failed at step fetch: no fetch route — not a git checkout and no omarchy CLI; the plugin repo (SoMaCoSF/somacomarchy-rex) is not published yet"
+  log_line "apply failed at fetch (no route)"
+  exit 0
+fi
+
+# --- step 3: install --------------------------------------------------
+# No engine, no installer: the pulled tree is the whole product.
+say "install: none — this plugin has no installer step"
+log_line "install: none"
+
+# --- step 4/5: verdict, then the detached restart ----------------------
+to_version="$(version_of)"
+if [[ "$to_version" == "$from_version" ]]; then
+  verdict "already current ($from_version)"
+  log_line "apply verdict: already current ($from_version)"
+  exit 0
+fi
+
+verdict "updated plugin $from_version -> $to_version"
+log_line "apply verdict: updated $from_version -> $to_version; shell restart scheduled"
+setsid nohup bash -c 'sleep 2; omarchy restart shell' >/dev/null 2>&1 &
+exit 0
