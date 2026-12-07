@@ -95,6 +95,12 @@ Item {
     ? status.creators : []
   readonly property var transport: status && status.transport
     ? status.transport : null
+  // The Settings seat's read model (v0.3.0): shape_config over
+  // server.status + server.whoami — tailscale, pairing, config
+  // generation/hash, host identity, listeners. Null until the
+  // first probe lands (and when the status read failed).
+  readonly property var config: status && status.config
+    ? status.config : null
   readonly property var board: status && status.board
     ? status.board : []
   readonly property var counts: status && status.counts

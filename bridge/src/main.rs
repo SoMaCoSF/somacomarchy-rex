@@ -1,4 +1,6 @@
 // Ghost Catalog: SOM-DOC-11119 | somacomarchy.rex | SoMaCoSF
+// (v0.3.0 Settings seat — server.tailscale.* verbs + the config
+// read: SOM-DOC-11122)
 // rex-bridge: the somacomarchy.rex panel's socket transport to the
 // Rex server.
 //
@@ -43,6 +45,17 @@
 //   rex-bridge ping
 //       server.version over the socket: {"ok":true,"via":"socket",
 //       "payload":{...}} or the transport object above.
+//   rex-bridge config
+//       The generic server-config read (v0.3.0): server.status +
+//       server.whoami over ONE connection, printed as
+//       {"ok":true,"via":"socket","config":{"status":{...},
+//       "whoami":{...}}}. The Settings seat's fields all live in
+//       these two replies (tailscale, pairing, listeners, config
+//       generation/hash, host identity); the probe reads the same
+//       pair through `call`. The server.tailscale.* verbs
+//       (enable/login/disable) ride `call` like every other
+//       method — they are local-only methods, and this socket is
+//       the local path the server accepts them on.
 //
 // The server exits when empty (exit_empty), so the socket may be
 // absent on a quiet machine. Like the CLI (its --autostart
@@ -217,6 +230,17 @@ impl Bridge {
     }
 }
 
+/// The generic server-config read: server.status + server.whoami
+/// over the one open connection, merged into a single object.
+/// Every Settings-seat field is derived from these two replies —
+/// nothing about the server's connection config lives anywhere
+/// else in its API.
+pub fn read_config(bridge: &mut Bridge) -> Result<Json, CallError> {
+    let status = bridge.call("server.status", Json::obj(vec![]))?;
+    let whoami = bridge.call("server.whoami", Json::obj(vec![]))?;
+    Ok(Json::obj(vec![("status", status), ("whoami", whoami)]))
+}
+
 pub fn socket_path() -> String {
     if let Ok(path) = std::env::var("REX_SOCKET") {
         if !path.is_empty() {
@@ -314,10 +338,42 @@ fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     let args = &argv[1..];
     if args.is_empty() {
-        eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping");
+        eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config");
         return 2;
     }
     match args[0].as_str() {
+        "config" => match connect_with_autostart() {
+            Ok(mut bridge) => match read_config(&mut bridge) {
+                Ok(config) => {
+                    print_json(&Json::obj(vec![
+                        ("ok", Json::Bool(true)),
+                        ("via", Json::Str("socket".into())),
+                        ("config", config),
+                    ]));
+                    0
+                }
+                Err(CallError::Api { code, message, status }) => {
+                    let mut pairs = vec![
+                        ("ok", Json::Bool(false)),
+                        ("error", Json::Str(format!("{}: {}", code, message))),
+                        ("code", Json::Str(code)),
+                    ];
+                    if let Some(status) = status {
+                        pairs.push(("status", Json::Num(status)));
+                    }
+                    print_json(&Json::obj(pairs));
+                    0
+                }
+                Err(err @ CallError::Transport(_)) => {
+                    print_json(&transport_object(&err));
+                    3
+                }
+            },
+            Err(err) => {
+                print_json(&transport_object(&err));
+                3
+            }
+        },
         "ping" => match connect_with_autostart() {
             Ok(mut bridge) => match bridge.call("server.version", Json::obj(vec![])) {
                 Ok(payload) => {
@@ -405,7 +461,7 @@ fn run() -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping");
+            eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config");
             2
         }
     }
@@ -560,6 +616,26 @@ mod tests {
                             r#"{{"type":"response","id":"{}","seq":0,"payload":{{"rex_version":"9.9.9-test","api_revision":31}}}}"#,
                             id
                         ),
+                        "server.status" => format!(
+                            r#"{{"type":"response","id":"{}","seq":0,"payload":{{"pid":4242,"instance_id":"inst-fake","host_id":"host-fake-1","started_at":"2026-12-07T00:00:00Z","exit_empty":true,"session_count":0,"tailscale":{{"state":"needs_login","auth_url":"https://login.tailscale.com/a/fake123","allow_tailnet_members":true,"https":{{"state":"pending"}}}},"pairing":{{"state":"off"}},"api_revision":31,"config":{{"generation":7,"hash":"abc123"}},"listeners":[{{"endpoint":"unix:///run/rex.sock","transport":"unix","primary":true}}]}}}}"#,
+                            id
+                        ),
+                        "server.whoami" => format!(
+                            r#"{{"type":"response","id":"{}","seq":0,"payload":{{"account":"vector","principal":{{"kind":"peer","transport":"unix"}}}}}}"#,
+                            id
+                        ),
+                        "server.tailscale.enable" => format!(
+                            r#"{{"type":"response","id":"{}","seq":0,"payload":{{"tailscale":{{"state":"starting","allow_tailnet_members":true,"https":{{"state":"pending"}}}}}}}}"#,
+                            id
+                        ),
+                        "server.tailscale.login" => format!(
+                            r#"{{"type":"response","id":"{}","seq":0,"payload":{{"tailscale":{{"state":"needs_login","auth_url":"https://login.tailscale.com/a/fake123","allow_tailnet_members":true,"https":{{"state":"pending"}}}}}}}}"#,
+                            id
+                        ),
+                        "server.tailscale.disable" => format!(
+                            r#"{{"type":"response","id":"{}","seq":0,"payload":{{"tailscale":{{"state":"disabled","allow_tailnet_members":true}}}}}}"#,
+                            id
+                        ),
                         "session.attach" => {
                             attached = true;
                             format!(
@@ -634,6 +710,87 @@ mod tests {
             .unwrap();
         let methods = fake.log.lock().unwrap().clone();
         assert_eq!(methods.len(), 4);
+    }
+
+    #[test]
+    fn tailscale_verbs_roundtrip() {
+        let fake = start_fake();
+        std::env::set_var("REX_NO_AUTOSTART", "1");
+        let mut bridge = Bridge::connect(&fake.path).unwrap();
+        // enable: hostname + the required allow flag ride the
+        // payload, exactly as the panel's Settings seat sends them.
+        let reply = bridge
+            .call(
+                "server.tailscale.enable",
+                Json::obj(vec![
+                    ("allow_tailnet_members", Json::Bool(true)),
+                    ("hostname", Json::Str("omen-02-rex".into())),
+                ]),
+            )
+            .unwrap();
+        let ts = reply.get("tailscale").unwrap();
+        assert_eq!(ts.get("state").and_then(|v| v.as_str()), Some("starting"));
+        // login: the sign-in link rides the reply while the state
+        // is needs_login.
+        let reply = bridge
+            .call("server.tailscale.login", Json::obj(vec![]))
+            .unwrap();
+        let ts = reply.get("tailscale").unwrap();
+        assert_eq!(
+            ts.get("state").and_then(|v| v.as_str()),
+            Some("needs_login")
+        );
+        assert_eq!(
+            ts.get("auth_url").and_then(|v| v.as_str()),
+            Some("https://login.tailscale.com/a/fake123")
+        );
+        // disable: state flips, the sign-in is kept server-side.
+        let reply = bridge
+            .call("server.tailscale.disable", Json::obj(vec![]))
+            .unwrap();
+        let ts = reply.get("tailscale").unwrap();
+        assert_eq!(ts.get("state").and_then(|v| v.as_str()), Some("disabled"));
+        let methods = fake.log.lock().unwrap().clone();
+        assert_eq!(
+            methods,
+            vec![
+                "server.tailscale.enable",
+                "server.tailscale.login",
+                "server.tailscale.disable"
+            ]
+        );
+    }
+
+    #[test]
+    fn config_read_merges_status_and_whoami() {
+        let fake = start_fake();
+        std::env::set_var("REX_NO_AUTOSTART", "1");
+        let mut bridge = Bridge::connect(&fake.path).unwrap();
+        let config = read_config(&mut bridge).unwrap();
+        let status = config.get("status").unwrap();
+        assert_eq!(
+            status.get("host_id").and_then(|v| v.as_str()),
+            Some("host-fake-1")
+        );
+        let ts = status.get("tailscale").unwrap();
+        assert_eq!(
+            ts.get("state").and_then(|v| v.as_str()),
+            Some("needs_login")
+        );
+        assert_eq!(
+            ts.get("auth_url").and_then(|v| v.as_str()),
+            Some("https://login.tailscale.com/a/fake123")
+        );
+        let cfg = status.get("config").unwrap();
+        assert!(matches!(cfg.get("generation"), Some(Json::Num(n)) if *n == 7.0));
+        assert_eq!(cfg.get("hash").and_then(|v| v.as_str()), Some("abc123"));
+        let whoami = config.get("whoami").unwrap();
+        assert_eq!(
+            whoami.get("account").and_then(|v| v.as_str()),
+            Some("vector")
+        );
+        let methods = fake.log.lock().unwrap().clone();
+        assert_eq!(methods, vec!["server.status", "server.whoami"]);
     }
 
     #[test]

@@ -24,20 +24,26 @@ import qs.Commons
 //
 // Tab seats (founder order 2026-12-07): Server (version / status /
 // whoami, plus the SOM-DOC-11016 update group), Sessions (the
-// session tree; create session, new window), Terminal (one block's
-// screen, input, processes, program status), Status (the
-// cross-session OSC 7501 board, blocked first). The active tab and
-// the terminal selection persist through bin/rex-state, so the
-// panel reopens as it was left (panel standard B3/B5).
+// session tree; create session, new window), Blocks (spawn and
+// inspect any block the server enumerates — v0.2.0), Terminal (one
+// block's screen, input, processes, program status), Status (the
+// cross-session OSC 7501 board, blocked first), Settings (the
+// server's connection config — built-in Tailscale first — v0.3.0,
+// SOM-DOC-11122). The active tab and the terminal selection
+// persist through bin/rex-state, so the panel reopens as it was
+// left (panel standard B3/B5).
 //
 // DESTRUCTIVE ACTIONS (panel standard H4 — capability color law):
 // this panel carries two destructive verbs — destroy session and
-// close block (bin/rex-act). Its header therefore runs MAROON
-// (the "?" badge), and each destructive action defaults to human
-// auth: a first tap arms it, a second tap within five seconds
-// fires it, and nothing destructive runs any other way.
+// close block (bin/rex-act) — and, on the Settings seat, three
+// config-changing verbs (Tailscale enable / sign-in link /
+// disable). Its header therefore runs MAROON (the "?" badge), and
+// each such action defaults to human auth: a first tap arms it, a
+// second tap within five seconds fires it, and nothing
+// destructive or config-changing runs any other way.
 // server.stop is excluded entirely — it is not a verb in
-// bin/rex-act and never will be in this panel.
+// bin/rex-act, bin/rex-bridge refuses it, and it never will be in
+// this panel.
 //
 // Polling: the probe polls every 5s ONLY while this panel is open
 // (Probe.active). Closed, the panel is silent — no heartbeat.
@@ -70,7 +76,28 @@ Item {
 
   // Tab seats.
   property string activeTab: "server"
-  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status"]
+  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status", "settings"]
+
+  // Settings seat state (v0.3.0): the freshest sign-in link a
+  // ts-login reply carried. The probe's config is the standing
+  // read; this only bridges the moments between the login reply
+  // and the next probe landing. It is cleared the moment the
+  // probed state leaves needs_login, and the seat never shows a
+  // link under any other state — a stale link is never presented
+  // as live.
+  property string settingsAuthUrl: ""
+
+  // The tailscale object the Settings seat renders (null until
+  // the first probe lands).
+  readonly property var cfgTs: probe.config && probe.config.tailscale
+    ? probe.config.tailscale : null
+
+  // The sign-in link to show while needs_login: the probe's when
+  // it carries one, else the login reply's.
+  readonly property string settingsAuthUrlShown: {
+    if (cfgTs && cfgTs.auth_url) return String(cfgTs.auth_url)
+    return root.settingsAuthUrl
+  }
 
   // UI state (bin/rex-state): loaded once per open; the active tab
   // and the terminal selection are panel controls persisted there.
@@ -317,6 +344,19 @@ Item {
       root.notice = "session destroyed"
     else if (op === "close-block")
       root.notice = "block closed"
+    else if (op === "ts-enable")
+      root.notice = "tailscale enable answered — state: "
+        + String((r.tailscale || {}).state || "unknown")
+    else if (op === "ts-login") {
+      if (r.auth_url) {
+        root.settingsAuthUrl = String(r.auth_url)
+        root.notice = "sign-in link ready — it is shown in the Settings seat, waiting for the box owner"
+      } else {
+        root.notice = "sign-in requested — the link has not landed yet; the Settings seat shows it when the server reports it"
+      }
+    }
+    else if (op === "ts-disable")
+      root.notice = "tailscale disabled — the device keeps its sign-in for the next enable"
     else if (op === "write")
       root.notice = ""
     probe.refresh()
@@ -446,6 +486,14 @@ Item {
         root.runAct("destroy-session", ["destroy-session", sessionId])
       else if (kind === "close-block")
         root.runAct("close-block", ["close-block", sessionId, blockId])
+      else if (kind === "ts-enable")
+        root.runAct("ts-enable", ["ts-enable",
+          tsAllowCheck.checked ? "true" : "false",
+          tsHostnameField.text.trim()])
+      else if (kind === "ts-login")
+        root.runAct("ts-login", ["ts-login"])
+      else if (kind === "ts-disable")
+        root.runAct("ts-disable", ["ts-disable"])
       return
     }
     root.confirmArm = { kind: kind, sessionId: sessionId,
@@ -507,6 +555,10 @@ Item {
   // ride the same 5s cycle. A selection that no longer exists is
   // cleared rather than left pointing at a dead block.
   function onProbeLanded() {
+    // A sign-in link is shown only while the probed state is
+    // needs_login; any other state retires the stashed link.
+    if (root.cfgTs && root.cfgTs.state !== "needs_login")
+      root.settingsAuthUrl = ""
     if (root.selectedBlockId) {
       var found = false
       var tb = root.terminalBlocks
@@ -850,7 +902,7 @@ Item {
 
           Text {
             Layout.fillWidth: true
-            text: "Destructive actions aboard: destroy session and close block. Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel."
+            text: "Destructive actions aboard: destroy session and close block. The Settings seat changes the server's connection config (built-in Tailscale on/off, sign-in link). Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel."
             color: root.maroon
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
@@ -923,6 +975,11 @@ Item {
               text: "Status"
               font.bold: root.activeTab === "status"
               onClicked: root.selectTab("status")
+            }
+            Button {
+              text: "Settings"
+              font.bold: root.activeTab === "settings"
+              onClicked: root.selectTab("settings")
             }
 
             Item { Layout.fillWidth: true }
@@ -1859,6 +1916,348 @@ Item {
                   color: Color.foreground
                   font.pixelSize: Style.font.bodySmall
                   wrapMode: Text.Wrap
+                }
+              }
+            }
+          }
+
+          // --------------------------------------------------
+          // SETTINGS seat (v0.3.0): the server's connection
+          // config, Tailscale first. Everything read here comes
+          // from the probe's config object (server.status +
+          // server.whoami, shaped by bin/rex-probe); the writes
+          // ride bin/rex-act's ts-* verbs over the bridge, each
+          // behind the two-tap confirm. server.tailscale.* are
+          // local-only methods — the server accepts them only
+          // over its own socket, which is the path this panel
+          // already uses.
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(10)
+            visible: root.activeTab === "settings"
+
+            Text {
+              Layout.fillWidth: true
+              visible: probe.state === "up"
+              text: "How this server can be reached: its built-in Tailscale device, its pairing state, and the listeners it answers on. The panel is a local client — these settings are the server's own, read and changed over its socket."
+              color: Qt.darker(Color.foreground, 1.5)
+              font.pixelSize: Style.font.caption
+              wrapMode: Text.Wrap
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: probe.state !== "up"
+              text: "The server is not answering, so there is no config to read. Start Rex on this machine and this seat fills in."
+              color: Color.foreground
+              font.pixelSize: Style.font.body
+              wrapMode: Text.Wrap
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Built-in Tailscale"
+              visible: probe.state === "up"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(6)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "A copy of Tailscale inside Rex: the server joins the tailnet as a device of its own (no system Tailscale needed), and other devices reach it over HTTPS once the listener is available."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "state: " + root.val(root.cfgTs, "state")
+                    + ((root.cfgTs && root.cfgTs.tailnet_name)
+                        ? " · tailnet " + String(root.cfgTs.tailnet_name) : "")
+                    + ((root.cfgTs && root.cfgTs.dns_name)
+                        ? " · device " + String(root.cfgTs.dns_name) : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.body
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "https: " + root.val(root.cfgTs, "https_state")
+                    + ((root.cfgTs && root.cfgTs.https_url)
+                        ? " · " + String(root.cfgTs.https_url) : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "who may connect: "
+                    + (root.cfgTs
+                        ? (root.cfgTs.allow_tailnet_members === true
+                            ? "tailnet members (the tailnet's access rules apply)"
+                            : (root.cfgTs.allow_tailnet_members === false
+                                ? "only the Tailscale user who signed the device in"
+                                : "—"))
+                        : "—")
+                    + ((root.cfgTs && root.cfgTs.account)
+                        ? " · signed in as " + String(root.cfgTs.account) : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!(root.cfgTs && root.cfgTs.tags
+                    && root.cfgTs.tags.length > 0)
+                  text: "tags: " + (root.cfgTs
+                    ? (root.cfgTs.tags || []).join(", ") : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!(root.cfgTs && root.cfgTs.control_url)
+                  text: "control server: " + (root.cfgTs
+                    ? String(root.cfgTs.control_url) : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!(root.cfgTs && root.cfgTs.error)
+                  text: "last error: " + (root.cfgTs
+                    ? String(root.cfgTs.error) : "")
+                  color: Color.urgent
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+
+                // needs_login: the device is waiting on the box
+                // owner. The link is shown only under this state,
+                // from the freshest read that carries it — never
+                // presented as live under any other state.
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(4)
+                  visible: !!(root.cfgTs
+                    && root.cfgTs.state === "needs_login")
+
+                  Text {
+                    Layout.fillWidth: true
+                    text: root.settingsAuthUrlShown !== ""
+                      ? "Sign-in link pending: the device is waiting for the box owner to open this link and sign it in. It stays live until the sign-in completes."
+                      : "Sign-in link pending: Tailscale has not issued the link yet. Requesting it again is safe — it starts nothing new."
+                    color: Color.foreground
+                    font.pixelSize: Style.font.body
+                    wrapMode: Text.Wrap
+                  }
+                  TextField {
+                    Layout.fillWidth: true
+                    visible: root.settingsAuthUrlShown !== ""
+                    text: root.settingsAuthUrlShown
+                    readOnly: true
+                    selectByMouse: true
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!(root.cfgTs
+                    && root.cfgTs.state === "needs_machine_approval")
+                  text: "The device is signed in and waiting for a tailnet admin to approve it in the Tailscale console."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.body
+                  wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(8)
+
+                  TextField {
+                    id: tsHostnameField
+                    Layout.fillWidth: true
+                    text: "omen-02-rex"
+                    placeholderText: "device name when Tailscale first starts"
+                  }
+                  CheckBox {
+                    id: tsAllowCheck
+                    text: "tailnet members may connect"
+                    checked: true
+                  }
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "The device name names the device when an enable first starts it; on a running device, enable only applies the member setting."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(8)
+                  visible: !!(root.cfgTs && root.cfgTs.state)
+
+                  Rectangle {
+                    width: 10
+                    height: 10
+                    radius: 5
+                    color: root.maroon
+                    Layout.alignment: Qt.AlignVCenter
+                  }
+                  Button {
+                    text: root.armed("ts-enable", "", "")
+                      ? "Tap again to enable Tailscale"
+                      : "Enable Tailscale"
+                    enabled: !actProcess.running
+                    onClicked: root.armOrFire("ts-enable", "", "")
+                  }
+                  Button {
+                    visible: !!(root.cfgTs
+                      && root.cfgTs.state === "needs_login")
+                    text: root.armed("ts-login", "", "")
+                      ? "Tap again to request the link"
+                      : "Request sign-in link"
+                    enabled: !actProcess.running
+                    onClicked: root.armOrFire("ts-login", "", "")
+                  }
+                  Button {
+                    visible: !!(root.cfgTs
+                      && root.cfgTs.state !== "disabled")
+                    text: root.armed("ts-disable", "", "")
+                      ? "Tap again to disable Tailscale"
+                      : "Disable Tailscale"
+                    enabled: !actProcess.running
+                    onClicked: root.armOrFire("ts-disable", "", "")
+                  }
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "Disabling closes every connection that came in over the tailnet; sessions keep running, and the device keeps its sign-in for the next enable."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Pairing"
+              visible: probe.state === "up"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "pairing: " + (probe.config && probe.config.pairing
+                    ? root.val(probe.config.pairing, "state") : "—")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.body
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "Pairing links are issued by the server when pairing is opened for a new device; the status this panel reads carries the state only, no live code or expiry. This seat reads pairing — it does not open it."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Server identity"
+              visible: probe.state === "up"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "host id:"
+                  color: Qt.darker(Color.foreground, 1.4)
+                  font.pixelSize: Style.font.caption
+                }
+                TextField {
+                  Layout.fillWidth: true
+                  text: probe.config
+                    ? String(probe.config.host_id || "—") : "—"
+                  readOnly: true
+                  selectByMouse: true
+                  font.pixelSize: Style.font.bodySmall
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "instance " + (probe.config
+                      ? root.shortId(probe.config.instance_id) : "—")
+                    + " · pid " + root.val(probe.config, "pid")
+                    + " · started " + root.val(probe.config, "started_at")
+                    + " · exits when empty: "
+                    + root.val(probe.config, "exit_empty")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "config: generation "
+                    + (probe.config && probe.config.config
+                        ? root.val(probe.config.config, "generation") : "—")
+                    + " · hash "
+                    + ((probe.config && probe.config.config
+                        && probe.config.config.hash)
+                        ? String(probe.config.config.hash) : "(none reported)")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "you, to this server: account "
+                    + (probe.config && probe.config.whoami
+                        ? root.val(probe.config.whoami, "account") : "—")
+                    + ((probe.config && probe.config.whoami
+                        && probe.config.whoami.principal)
+                        ? " · " + root.val(probe.config.whoami.principal, "kind")
+                          + " over "
+                          + root.val(probe.config.whoami.principal, "transport")
+                        : "")
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Listeners"
+              visible: probe.state === "up"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Repeater {
+                  model: (probe.config && probe.config.listeners)
+                    ? probe.config.listeners : []
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: String(modelData.endpoint || "")
+                      + " · " + String(modelData.transport || "")
+                      + (modelData.admission
+                          ? " · " + String(modelData.admission) : "")
+                      + (modelData.primary ? " · primary" : "")
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                    elide: Text.ElideRight
+                  }
                 }
               }
             }

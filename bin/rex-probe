@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
 # (v0.2.0 transport + spawn enumeration: SOM-DOC-11119)
+# (v0.3.0 "config" shaping for the Settings seat: SOM-DOC-11122)
 # somacomarchy.rex probe: print ONE JSON status object for the plugin.
 #
 # Everything the QML surfaces know about the Rex server comes from
@@ -64,7 +65,10 @@
 #    "counts": {"sessions": int, "windows": int, "blocks": int,
 #               "terminal_blocks": int, "blocked": int, "working": int},
 #    "transport": {"mode": "bridge"|"cli"|"mixed",
-#                  "fallbacks": int}}
+#                  "fallbacks": int},
+#    "config": {...}|null}        # v0.3.0: shape_config(status,
+#                                  # whoami) — the Settings seat's
+#                                  # read model (see below)
 #
 # Detached blocks (spawned with session.new_block and not yet
 # placed in a window) ride in "detached_blocks" — session.view
@@ -257,6 +261,68 @@ def shape_creators(raw):
     return creators
 
 
+def shape_config(status, whoami):
+    """server.status + server.whoami -> the Settings seat's read
+    model (v0.3.0, SOM-DOC-11122). Every connection-config field
+    the seat renders is derived here from these two replies and
+    nowhere else:
+
+      tailscale.state / auth_url (+ auth_url_present) /
+        allow_tailnet_members / dns_name / tailnet_name /
+        https_state / https_url / account / error / tags /
+        control_url     <- status.tailscale (+ .https, .account)
+      pairing.state     <- status.pairing (the status object
+        carries no pairing code or TTL — codes ride the
+        server.pairing.open reply, a write path this panel does
+        not take; the seat says so)
+      config.generation / config.hash <- status.config
+      host_id / instance_id / pid / started_at / exit_empty
+                        <- status, top level
+      listeners         <- status.listeners, verbatim
+      whoami            <- server.whoami, verbatim
+
+    A field the server left out stays null (or [] / "" where the
+    shape fixes it) — the seat renders the absence, never a guess.
+    The requested hostname is NOT a status field: it is an
+    enable-time input, and once the device is known its name is
+    dns_name. The seat's hostname field is that input, not a
+    readback."""
+    if not isinstance(status, dict):
+        return None
+    ts = status.get("tailscale") or {}
+    https = ts.get("https") or {}
+    account = ts.get("account") or {}
+    pairing = status.get("pairing") or {}
+    cfg = status.get("config") or {}
+    auth_url = ts.get("auth_url") or None
+    return {
+        "host_id": status.get("host_id"),
+        "instance_id": status.get("instance_id"),
+        "pid": status.get("pid"),
+        "started_at": status.get("started_at"),
+        "exit_empty": status.get("exit_empty"),
+        "tailscale": {
+            "state": ts.get("state"),
+            "auth_url": auth_url,
+            "auth_url_present": bool(auth_url),
+            "allow_tailnet_members": ts.get("allow_tailnet_members"),
+            "dns_name": ts.get("dns_name"),
+            "tailnet_name": ts.get("tailnet_name"),
+            "https_state": https.get("state"),
+            "https_url": https.get("url"),
+            "account": account.get("login_name"),
+            "error": ts.get("error"),
+            "tags": ts.get("tags") or [],
+            "control_url": ts.get("control_url"),
+        },
+        "pairing": {"state": pairing.get("state")},
+        "config": {"generation": cfg.get("generation"),
+                   "hash": cfg.get("hash") or ""},
+        "listeners": status.get("listeners") or [],
+        "whoami": whoami if isinstance(whoami, dict) else None,
+    }
+
+
 def session_blocks(sess):
     """Every block of a session: placed (per window) then detached."""
     for win in sess["windows"]:
@@ -326,6 +392,7 @@ def main():
         "board": [],
         "counts": empty_counts(),
         "transport": {"mode": "cli", "fallbacks": 0},
+        "config": None,
     }
     if (shutil.which("rex") is None and not _rex_exists()
             and not _bridge_available()):
@@ -352,6 +419,8 @@ def main():
             server[key] = None
             if server["error"] is None:
                 server["error"] = "%s: %s" % (method, exc)
+    result["config"] = shape_config(server["status"],
+                                     server["whoami"])
     try:
         result["creators"] = shape_creators(
             rex_call("block_creator.list"))

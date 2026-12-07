@@ -2,6 +2,7 @@
 # Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
 # somacomarchy.rex action verb: the panel's hands.
 # (v0.2.0 spawn verbs: SOM-DOC-11119)
+# (v0.3.0 Settings-seat config verbs: SOM-DOC-11122)
 #
 # Every panel action runs through this script, over the probe's
 # transport: bin/rex-bridge (the server's own socket protocol)
@@ -59,6 +60,37 @@
 #   rex-act data-ticket <session_id> <block_id> [data_ref_id]
 #                       [subprotocol]
 #       -> {ok, ticket, expires_in_ms}   (data.connect)
+#   rex-act server-config
+#       -> {ok, config}   (server.status + server.whoami, shaped
+#          by the probe's shape_config — the Settings seat's read
+#          model, for validators and the seat's own checks)
+#
+# CONFIG verbs (v0.3.0, the Settings seat). These change the
+# server's connection configuration, so the panel arms every one
+# of them behind the same two-tap confirm as the destructive
+# verbs (H4). server.tailscale.* are local-only methods: the
+# server accepts them only over its own unix socket (or named
+# pipe) — exactly the bridge's path, never over the tailnet.
+# server.stop is NOT a verb here either (see below).
+#
+#   rex-act ts-enable <allow:true|false> [hostname]
+#       -> {ok, tailscale}   (server.tailscale.enable;
+#          allow_tailnet_members is required by the schema;
+#          hostname rides only when given — it names the device
+#          when this call starts it and is ignored once running)
+#   rex-act ts-login
+#       -> {ok, tailscale, auth_url, status_polls}
+#          (server.tailscale.login — documented idempotent:
+#          asking again while a sign-in is under way starts
+#          nothing new. The link may land after the login reply,
+#          so this verb then polls server.status briefly
+#          (REX_TS_POLL_SEC apart, at most REX_TS_POLLS reads)
+#          until auth_url shows, and returns the freshest
+#          tailscale object it saw.)
+#   rex-act ts-disable
+#       -> {ok, tailscale}   (server.tailscale.disable — turns
+#          built-in Tailscale off, keeping the device's sign-in
+#          for the next enable; idempotent)
 #
 # Spawn trailing arguments: the first is the label UNLESS it
 # starts with "{" — then it is the options JSON; two trailing
@@ -75,8 +107,10 @@
 #       -> {ok, block_id, revision}   (block.close)
 
 import json
+import os
 import subprocess
 import sys
+import time
 
 # The shaping code is shared with bin/rex-probe by import from this
 # script's own directory — one data path, two entry points.
@@ -268,6 +302,52 @@ def main(argv):
             return out({"ok": True,
                         "ticket": reply.get("ticket"),
                         "expires_in_ms": reply.get("expires_in_ms")})
+        if verb == "server-config":
+            status = rex_call("server.status")
+            whoami = rex_call("server.whoami")
+            return out({"ok": True, "config": _probe.shape_config(
+                status, whoami)})
+        if verb == "ts-enable" and len(args) >= 1:
+            payload = {"allow_tailnet_members":
+                       str(args[0]).lower() == "true"}
+            if len(args) >= 2 and args[1]:
+                payload["hostname"] = args[1]
+            reply = rex_call("server.tailscale.enable", payload)
+            return out({"ok": True,
+                        "tailscale": reply.get("tailscale")})
+        if verb == "ts-login":
+            reply = rex_call("server.tailscale.login", {})
+            ts = reply.get("tailscale") or {}
+            polls = 0
+            # The link may land after the login reply (the server
+            # asks Tailscale for it in the background): poll the
+            # status briefly and keep the freshest object.
+            try:
+                max_polls = int(os.environ.get("REX_TS_POLLS", "6"))
+            except ValueError:
+                max_polls = 6
+            try:
+                poll_sec = float(os.environ.get(
+                    "REX_TS_POLL_SEC", "0.75"))
+            except ValueError:
+                poll_sec = 0.75
+            while not ts.get("auth_url") and polls < max_polls:
+                time.sleep(poll_sec)
+                polls += 1
+                try:
+                    status = rex_call("server.status")
+                except Exception:
+                    break
+                fresh = status.get("tailscale") or {}
+                if fresh:
+                    ts = fresh
+            return out({"ok": True, "tailscale": ts,
+                        "auth_url": ts.get("auth_url"),
+                        "status_polls": polls})
+        if verb == "ts-disable":
+            reply = rex_call("server.tailscale.disable", {})
+            return out({"ok": True,
+                        "tailscale": reply.get("tailscale")})
         if verb == "destroy-session" and len(args) == 1:
             rex_call("session.destroy", {"session_id": args[0]})
             return out({"ok": True})

@@ -73,6 +73,14 @@ REPLIES = {
                                       "creator_name":
                                           "com.superlogical.fs",
                                       "flavor": "com.superlogical.fs.fs"}]}]}]},
+    "server.tailscale.enable": {"tailscale": {
+        "state": "starting", "allow_tailnet_members": True,
+        "https": {"state": "pending"}}},
+    "server.tailscale.login": {"tailscale": {
+        "state": "needs_login", "allow_tailnet_members": True,
+        "https": {"state": "pending"}}},
+    "server.tailscale.disable": {"tailscale": {
+        "state": "disabled", "allow_tailnet_members": True}},
     "session.create": {"session_id": "session:fake-new",
                        "initial_windows": [{"window_id": "window:new",
                                             "block_ids": ["block:new"],
@@ -138,6 +146,39 @@ REPLIES = {
                   "window_id": "window:fake-1"}},
     "data.connect": {"ticket": "ticket:fake", "expires_in_ms": 60000},
 }
+
+# FAKE_REX_TS=needs_login swaps server.status for the full
+# needs_login object (the Settings seat's fixture): the device is
+# on, waiting for its owner, link issued, HTTPS still pending.
+if os.environ.get("FAKE_REX_TS") == "needs_login":
+    REPLIES["server.status"] = {
+        "pid": 4242, "session_count": 1, "api_revision": 31,
+        "instance_id": "inst-fake-1",
+        "host_id": "910f2f22-c870-4ce2-a8b6-cfbeb4c89050",
+        "started_at": "2026-12-07T00:00:00Z", "exit_empty": True,
+        "tailscale": {"state": "needs_login",
+                      "auth_url":
+                          "https://login.tailscale.com/a/fake123",
+                      "allow_tailnet_members": True,
+                      "https": {"state": "pending"}},
+        "pairing": {"state": "off"},
+        "config": {"generation": 7, "hash": "abc123"},
+        "listeners": [
+            {"endpoint": "unix:///run/rex.sock",
+             "transport": "unix", "admission": "peer_credentials",
+             "primary": True},
+            {"endpoint": "login-server:///run/rex-login.sock",
+             "transport": "unix", "admission": "login_server"}]}
+
+if method == "server.tailscale.enable":
+    # Echo the member flag the caller sent, like the real server
+    # applies it.
+    print(json.dumps({"tailscale": {
+        "state": "starting",
+        "allow_tailnet_members":
+            bool(payload.get("allow_tailnet_members")),
+        "https": {"state": "pending"}}}))
+    sys.exit(0)
 
 if method == "block.method":
     inner = payload.get("method")
@@ -352,6 +393,134 @@ class TestAct(BridgeCase):
         self.assertFalse(json.loads(proc.stdout)["ok"])
 
 
+class TestSettings(BridgeCase):
+    """The v0.3.0 Settings seat data layer (SOM-DOC-11122): the
+    probe's config shaping and rex-act's ts-* verbs, graded
+    against the fake CLI. The seat renders exactly this shape."""
+
+    def payload_of(self, method):
+        for call in self.calls():
+            if call[2] == method:
+                return json.loads(call[3]) if len(call) > 3 else {}
+        self.fail("method not called: %s" % method)
+
+    def test_probe_config_disabled_default(self):
+        proc = self.run_bin("rex-probe")
+        data = json.loads(proc.stdout)
+        cfg = data["config"]
+        ts = cfg["tailscale"]
+        self.assertEqual(ts["state"], "disabled")
+        self.assertIsNone(ts["auth_url"])
+        self.assertFalse(ts["auth_url_present"])
+        self.assertFalse(ts["allow_tailnet_members"])
+        self.assertIsNone(ts["dns_name"])
+        self.assertIsNone(ts["https_state"])
+        self.assertEqual(cfg["pairing"]["state"], "off")
+        # The default fixture reports no config block and no
+        # host id: the shaping renders the absence, not a guess.
+        self.assertIsNone(cfg["config"]["generation"])
+        self.assertEqual(cfg["config"]["hash"], "")
+        self.assertIsNone(cfg["host_id"])
+        self.assertEqual(len(cfg["listeners"]), 1)
+        self.assertEqual(cfg["whoami"]["account"], "vector")
+
+    def test_probe_config_needs_login_fixture(self):
+        proc = self.run_bin(
+            "rex-probe", env_extra={"FAKE_REX_TS": "needs_login"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        cfg = data["config"]
+        ts = cfg["tailscale"]
+        # The pending state, rendered truthfully: link present and
+        # flagged present, device not yet named, HTTPS pending.
+        self.assertEqual(ts["state"], "needs_login")
+        self.assertTrue(ts["auth_url_present"])
+        self.assertEqual(ts["auth_url"],
+                         "https://login.tailscale.com/a/fake123")
+        self.assertTrue(ts["allow_tailnet_members"])
+        self.assertEqual(ts["https_state"], "pending")
+        self.assertIsNone(ts["https_url"])
+        self.assertIsNone(ts["dns_name"])
+        self.assertIsNone(ts["account"])
+        self.assertEqual(cfg["host_id"],
+                         "910f2f22-c870-4ce2-a8b6-cfbeb4c89050")
+        self.assertEqual(cfg["config"]["generation"], 7)
+        self.assertEqual(cfg["config"]["hash"], "abc123")
+        self.assertEqual(cfg["pairing"]["state"], "off")
+        self.assertEqual(len(cfg["listeners"]), 2)
+        self.assertEqual(cfg["listeners"][0]["admission"],
+                         "peer_credentials")
+
+    def test_server_config_verb(self):
+        proc = self.run_bin("rex-act", "server-config")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["config"]["tailscale"]["state"],
+                         "disabled")
+        self.assertEqual(data["config"]["whoami"]["account"],
+                         "vector")
+
+    def test_ts_enable_payload_mapping(self):
+        proc = self.run_bin("rex-act", "ts-enable", "true",
+                            "omen-02-rex")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["tailscale"]["state"], "starting")
+        self.assertTrue(data["tailscale"]["allow_tailnet_members"])
+        self.assertEqual(
+            self.payload_of("server.tailscale.enable"),
+            {"allow_tailnet_members": True,
+             "hostname": "omen-02-rex"})
+
+        proc = self.run_bin("rex-act", "ts-enable", "false")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertFalse(data["tailscale"]["allow_tailnet_members"])
+        payloads = [json.loads(c[3]) for c in self.calls()
+                    if c[2] == "server.tailscale.enable"]
+        self.assertEqual(payloads[-1],
+                         {"allow_tailnet_members": False})
+
+    def test_ts_disable_payload(self):
+        proc = self.run_bin("rex-act", "ts-disable")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["tailscale"]["state"], "disabled")
+        self.assertEqual(
+            self.payload_of("server.tailscale.disable"), {})
+
+    def test_ts_login_polls_status_for_the_link(self):
+        # The fake's login reply carries NO auth_url; the link
+        # only exists in the needs_login server.status. The verb
+        # must poll status and return the link it found there.
+        proc = self.run_bin(
+            "rex-act", "ts-login",
+            env_extra={"FAKE_REX_TS": "needs_login",
+                       "REX_TS_POLL_SEC": "0.01"})
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["auth_url"],
+                         "https://login.tailscale.com/a/fake123")
+        self.assertEqual(data["tailscale"]["state"], "needs_login")
+        self.assertGreaterEqual(data["status_polls"], 1)
+        methods = self.methods_called()
+        self.assertLess(methods.index("server.tailscale.login"),
+                        methods.index("server.status"))
+
+    def test_ts_login_link_not_landed_yet(self):
+        # Default fixture: status never reports a link. The verb
+        # polls its bounded count and says so (auth_url null) —
+        # it never invents one.
+        proc = self.run_bin(
+            "rex-act", "ts-login",
+            env_extra={"REX_TS_POLL_SEC": "0.01",
+                       "REX_TS_POLLS": "2"})
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertIsNone(data["auth_url"])
+        self.assertEqual(data["status_polls"], 2)
+
+
 class TestState(BridgeCase):
     def test_state_roundtrip(self):
         proc = self.run_bin("rex-state", "get")
@@ -378,14 +547,14 @@ class TestUpdateCheck(BridgeCase):
     def test_newer_upstream_is_available(self):
         up = os.path.join(self.tmp.name, "manifest.json")
         with open(up, "w") as fh:
-            json.dump({"version": "0.3.0"}, fh)
+            json.dump({"version": "0.4.0"}, fh)
         proc = self.run_bin(
             "rex-update-check",
             env_extra={"REX_PLUGIN_RAW_URL": "file://" + up})
         data = json.loads(proc.stdout)
         self.assertEqual(data["state"], "available")
         self.assertEqual(data["components"][0]["current"]["version"],
-                         "0.2.0")
+                         "0.3.0")
 
 
 class TestActSpawn(BridgeCase):
@@ -618,6 +787,16 @@ class FakeWsServer:
                      "events": {}}}]},
         "session.new_block": {"block_id": "block:spawned-1",
                               "revision": 3},
+        "server.tailscale.enable": {"tailscale": {
+            "state": "starting", "allow_tailnet_members": True,
+            "https": {"state": "pending"}}},
+        "server.tailscale.login": {"tailscale": {
+            "state": "needs_login",
+            "auth_url": "https://login.tailscale.com/a/ws-fake",
+            "allow_tailnet_members": True,
+            "https": {"state": "pending"}}},
+        "server.tailscale.disable": {"tailscale": {
+            "state": "disabled", "allow_tailnet_members": True}},
     }
 
     def __init__(self, sock_path):
@@ -790,6 +969,58 @@ class TestBridgeSocket(BridgeCase):
             {"session_id": "session:fake-1",
              "flavor": "com.superlogical.terminal.shell",
              "label": "ws-shell"})
+
+    def test_ts_verbs_ride_the_socket(self):
+        # Enable: hostname + the required member flag, verbatim.
+        proc = self.run_bin("rex-act", "ts-enable", "true",
+                            "omen-02-rex", env_extra=self.bridge_env)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["tailscale"]["state"], "starting")
+        self.assertEqual(
+            self.server.payload_of("server.tailscale.enable"),
+            {"allow_tailnet_members": True,
+             "hostname": "omen-02-rex"})
+
+        # Login: the fake's reply already carries the link, so
+        # the verb must NOT poll server.status for it.
+        proc = self.run_bin("rex-act", "ts-login",
+                            env_extra=self.bridge_env)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["auth_url"],
+                         "https://login.tailscale.com/a/ws-fake")
+        self.assertEqual(data["status_polls"], 0)
+        self.assertIsNone(self.server.payload_of("server.status"))
+
+        proc = self.run_bin("rex-act", "ts-disable",
+                            env_extra=self.bridge_env)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["tailscale"]["state"], "disabled")
+
+        # Everything rode the socket; the CLI fake never ran, and
+        # no attach was needed (no session_id in any payload).
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.server.methods(),
+                         ["server.tailscale.enable",
+                          "server.tailscale.login",
+                          "server.tailscale.disable"])
+
+    def test_bridge_config_subcommand(self):
+        proc = subprocess.run(
+            [os.path.join(BIN, "rex-bridge"), "config"],
+            capture_output=True, text=True, timeout=30,
+            env=dict(self.env, REX_SOCKET=self.sock,
+                     REX_NO_AUTOSTART="1"))
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["via"], "socket")
+        self.assertEqual(data["config"]["status"]["pid"], 4242)
+        self.assertEqual(data["config"]["whoami"]["account"],
+                         "vector")
+        self.assertEqual(self.server.methods(),
+                         ["server.status", "server.whoami"])
 
     def test_bridge_binary_refuses_server_stop(self):
         proc = subprocess.run(
