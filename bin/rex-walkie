@@ -89,8 +89,11 @@ def run_core(args, capture=True):
 
 
 def core_args(extra):
-    return ["--seat-dir", seat_dir(),
-            "--state-dir", sc.plugin_state_dir()] + extra
+    # walkie-core dispatches on args[0] (the subcommand) and scans the
+    # remaining args for flags, so the global --seat-dir/--state-dir
+    # pair must ride AFTER the subcommand, never before it.
+    return extra + ["--seat-dir", seat_dir(),
+                    "--state-dir", sc.plugin_state_dir()]
 
 
 def wav_to_pcm(wav, pcm):
