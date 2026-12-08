@@ -1,0 +1,23 @@
+[package]
+name = "walkie-core"
+version = "0.1.0"
+edition = "2021"
+description = "SOM-DOC-11170 Rex Walkie session core: pqbind dual-contribution call setup (public API, as-is) composed with the pqstream ceremony/channel validated path (CeremonyBook::establish, as-is). No new handshake is defined here; the crate composes two existing, exercised constructions exactly as the SOM-DOC-11150 rig composed them."
+license = "Apache-2.0"
+
+[dependencies]
+# His crate, consumed ONLY through its public API (path dep on the
+# evaluated clone — the same code DOSSIER-11149 read and the 11150
+# rig exercised). AGPL: no pqbind code is copied or adapted into
+# this crate; walkie-core calls connect/accept/Binding/StreamFrames
+# like any downstream user.
+pqbind = { path = "../../../harvest/alpharomerojl/src/pqbind/crates/pqbind" }
+# Our crate, as-is (omarchy-pqstream core, SOM-DOC-11075+).
+pqstream = { path = "../../omarchy-pqstream/core" }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+hex = "0.4"
+getrandom = "0.3"
+base64 = "0.22"

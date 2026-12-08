@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11170 | somacomarchy.rex | SoMaCoSF
+"""rex-walkie: the Rex Walkie seat (SOM-DOC-11170).
+
+PQ-encrypted voice channels between the founder's own seats,
+riding the fleet's existing constructions — no new handshake:
+
+  SETUP  pqbind dual-contribution bind (public API, pin-before-
+         trust enrollment; uniform REFUSED for unenrolled keys),
+         driven by bin/walkie-core (walkie/ crate).
+  SEAL   pqstream CeremonyBook::establish channel at the host
+         seat; bursts sealed per sender direction; the channel's
+         direction lines ride the 11167 stream grammar as
+         walkie.frame blocks on the "walkie" stream.
+  AUDIO  PCM s16le 16 kHz mono, 100 ms frames. Capture on the
+         box via pw-record (the 11169-proven path); playback via
+         pw-play; live STT caption via the Conversation lane's
+         conversation-dictate verb when present.
+
+Verbs (one JSON object on stdout; exit 0 handled, 2 usage,
+3 refused/unreachable):
+
+  rex-walkie init --seat-id ID --endpoint IP:PORT
+  rex-walkie card                     print this seat's card
+  rex-walkie enroll <card.json>       enroll a peer seat card
+  rex-walkie seats                    enrolled seats + registry
+  rex-walkie presence                 ping every enrolled peer
+  rex-walkie serve [--send WAV ...] [--autoplay] [--listen A:P]
+  rex-walkie stop                     stop the seat daemon
+  rex-walkie call SEAT [--send WAV ...] [--play] [--caption]
+  rex-walkie capture --seconds N --out WAV   (pw-record, box seat)
+  rex-walkie inbox                    received bursts on this seat
+  rex-walkie status                   seat + walkie stream counts
+  rex-walkie receipts [n]             walkie-* receipts tail
+
+Seat state lives at <plugin state>/walkie-seat/ (identity seeds
+0600, card, peer cards, inbox/outbox, per-call line stores).
+Receipts ride the plugin receipts log with kinds walkie-* —
+metadata only: seats, pins, frame counts, durations, hashes of
+audio (never audio, never transcripts).
+"""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stream_common as sc  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FRAME_BYTES = 3200  # 100 ms of s16le 16 kHz mono
+RATE = 16000
+
+
+def out(obj, code=0):
+    print(json.dumps(obj))
+    return code
+
+
+def seat_dir():
+    return os.path.join(sc.plugin_state_dir(), "walkie-seat")
+
+
+def core_bin():
+    cand = os.environ.get("WALKIE_CORE_BIN")
+    if cand and os.path.exists(cand):
+        return cand
+    built = os.path.join(HERE, "..", "walkie", "target", "release",
+                         "walkie-core")
+    if os.path.exists(built):
+        return os.path.abspath(built)
+    return os.path.join(HERE, "walkie-core")  # the wrapper script
+
+
+def run_core(args, capture=True):
+    proc = subprocess.run([core_bin()] + args,
+                          capture_output=capture, text=True)
+    text = (proc.stdout or "").strip()
+    try:
+        obj = json.loads(text) if text else {}
+    except Exception:
+        obj = {"ok": False, "raw": text[:400],
+               "stderr": (proc.stderr or "")[:400]}
+    return proc.returncode, obj
+
+
+def core_args(extra):
+    return ["--seat-dir", seat_dir(),
+            "--state-dir", sc.plugin_state_dir()] + extra
+
+
+def wav_to_pcm(wav, pcm):
+    proc = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+         "-i", wav, "-ar", str(RATE), "-ac", "1", "-f", "s16le", pcm],
+        capture_output=True, text=True)
+    return proc.returncode == 0 and os.path.exists(pcm)
+
+
+def pcm_frames(n_bytes):
+    return (n_bytes + FRAME_BYTES - 1) // FRAME_BYTES
+
+
+# ------------------------------------------------------------------
+# identity / enrollment passthrough
+# ------------------------------------------------------------------
+
+def cmd_init(seat_id, endpoint):
+    code, obj = run_core(core_args(
+        ["init", "--seat-id", seat_id, "--endpoint", endpoint]))
+    return out(obj, 0 if obj.get("ok") else 2)
+
+
+def cmd_card():
+    path = os.path.join(seat_dir(), "card.json")
+    if not os.path.exists(path):
+        return out({"ok": False, "error": "no seat here; run init"}, 2)
+    with open(path) as fh:
+        return out(json.load(fh))
+
+
+def cmd_enroll(card_path):
+    code, obj = run_core(core_args(["enroll", "--card", card_path]))
+    return out(obj, 0 if obj.get("ok") else 2)
+
+
+def cmd_seats():
+    code, obj = run_core(core_args(["status"]))
+    return out(obj, 0 if obj.get("ok") else 2)
+
+
+# ------------------------------------------------------------------
+# presence
+# ------------------------------------------------------------------
+
+def cmd_presence():
+    code, status = run_core(core_args(["status"]))
+    if not status.get("ok"):
+        return out({"ok": False, "error": "seat not initialized"}, 2)
+    seats = []
+    for peer in status.get("peers") or []:
+        pcode, pong = run_core(["ping", "--addr", peer["endpoint"]],
+                               capture=True)
+        seats.append({
+            "seat_id": peer["seat_id"], "endpoint": peer["endpoint"],
+            "enrolled_pin": peer["pin"],
+            "reachable": bool(pong.get("reachable")),
+            "presented_pin": pong.get("pin"),
+            "pin_match": pong.get("pin") == peer["pin"]})
+    sc.log_receipt("walkie-presence", {
+        "seat": status.get("seat"),
+        "peers": [{k: s[k] for k in ("seat_id", "reachable", "pin_match")}
+                  for s in seats]})
+    return out({"ok": True, "verb": "presence",
+                "seat": status.get("seat"), "seats": seats})
+
+
+# ------------------------------------------------------------------
+# serve / stop
+# ------------------------------------------------------------------
+
+def pidfile():
+    return os.path.join(seat_dir(), "serve.pid")
+
+
+def cmd_serve(send_wavs, autoplay, listen):
+    sd = seat_dir()
+    os.makedirs(os.path.join(sd, "outbox"), exist_ok=True)
+    pcm_args = []
+    for i, wav in enumerate(send_wavs):
+        pcm = os.path.join(sd, "outbox", f"queued-{i + 1}.pcm")
+        if not wav_to_pcm(wav, pcm):
+            return out({"ok": False,
+                        "error": f"ffmpeg could not convert {wav}"}, 2)
+        pcm_args += ["--send", pcm]
+    args = core_args(["serve"] + pcm_args)
+    if listen:
+        args += ["--listen", listen]
+    if autoplay:
+        args += ["--autoplay"]
+    log_path = os.path.join(sd, "serve.log")
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen([core_bin()] + args, stdout=log,
+                                stderr=log, start_new_session=True)
+    with open(pidfile(), "w") as fh:
+        fh.write(str(proc.pid))
+    sc.log_receipt("walkie-serve", {
+        "seat_dir": sd, "pid": proc.pid,
+        "queued_bursts": len(send_wavs), "autoplay": autoplay})
+    return out({"ok": True, "verb": "serve", "pid": proc.pid,
+                "queued_bursts": len(send_wavs), "log": log_path})
+
+
+def cmd_stop():
+    pf = pidfile()
+    if not os.path.exists(pf):
+        return out({"ok": True, "verb": "stop", "was": "not-running"})
+    with open(pf) as fh:
+        pid = int(fh.read().strip())
+    try:
+        os.kill(pid, signal.SIGTERM)
+        was = "stopped"
+    except ProcessLookupError:
+        was = "already-dead"
+    os.remove(pf)
+    sc.log_receipt("walkie-serve-stop", {"pid": pid, "was": was})
+    return out({"ok": True, "verb": "stop", "pid": pid, "was": was})
+
+
+# ------------------------------------------------------------------
+# call
+# ------------------------------------------------------------------
+
+def dictate_bin():
+    cand = shutil.which("conversation-dictate")
+    if cand:
+        return cand
+    fleet = os.path.expanduser(
+        "~/.config/omarchy/plugins/somacomarchy.conversation"
+        "/bin/conversation-dictate")
+    return fleet if os.path.exists(fleet) else None
+
+
+def cmd_call(peer, send_wavs, play, caption):
+    sd = seat_dir()
+    with tempfile.TemporaryDirectory() as td:
+        pcm_args = []
+        for i, wav in enumerate(send_wavs):
+            pcm = os.path.join(td, f"send-{i + 1}.pcm")
+            if not wav_to_pcm(wav, pcm):
+                return out({"ok": False,
+                            "error": f"ffmpeg could not convert {wav}"}, 2)
+            pcm_args += ["--send", pcm]
+        code, obj = run_core(core_args(
+            ["call", "--peer", peer] + pcm_args +
+            ["--recv-dir", os.path.join(sd, "inbox")]))
+    if not obj.get("ok"):
+        return out(obj, 3 if obj.get("bind") == "refused" else 2)
+    received = sorted(
+        f for f in os.listdir(os.path.join(sd, "inbox"))
+        if f.startswith(obj.get("call", "")) and f.endswith(".wav"))
+    played = False
+    if play and received and shutil.which("pw-play"):
+        for wav in received:
+            subprocess.run(["pw-play", os.path.join(sd, "inbox", wav)],
+                           capture_output=True)
+        played = True
+    captions = []
+    if caption and received:
+        dbin = dictate_bin()
+        if dbin:
+            for wav in received:
+                proc = subprocess.run(
+                    [dbin, "--file", os.path.join(sd, "inbox", wav)],
+                    capture_output=True, text=True)
+                try:
+                    res = json.loads(proc.stdout.strip().splitlines()[-1])
+                except Exception:
+                    res = {}
+                captions.append({
+                    "burst_file": wav,
+                    "engine": res.get("engine"),
+                    "seconds": res.get("seconds"),
+                    "words": len((res.get("transcript") or "").split()),
+                    "transcript": res.get("transcript")})
+        else:
+            captions = [{"error": "conversation-dictate not found"}]
+    sc.log_receipt("walkie-call", {
+        "call": obj.get("call"), "peer": peer, "bind": obj.get("bind"),
+        "channel": (obj.get("channel") or "")[:16],
+        "sent_bursts": obj.get("sent_bursts"),
+        "sent_frames": obj.get("sent_frames"),
+        "received_bursts": obj.get("received_bursts"),
+        "received_frames": obj.get("received_frames"),
+        "verify": obj.get("verify"), "played": played,
+        "captioned": len([c for c in captions if "transcript" in c])})
+    obj["received_files"] = received
+    obj["played"] = played
+    if caption:
+        obj["captions"] = captions
+    return out(obj)
+
+
+# ------------------------------------------------------------------
+# capture / inbox / status / receipts
+# ------------------------------------------------------------------
+
+def cmd_capture_run(seconds, wav):
+    if not shutil.which("pw-record"):
+        return out({"ok": False, "error": "pw-record not found"}, 2)
+    try:
+        subprocess.run(["timeout", str(seconds), "pw-record",
+                        "--rate", str(RATE), "--channels", "1",
+                        "--format", "s16", wav],
+                       capture_output=True, text=True,
+                       timeout=seconds + 20)
+    except Exception as e:
+        return out({"ok": False, "error": str(e)}, 2)
+    if not os.path.exists(wav):
+        return out({"ok": False, "error": "no capture file"}, 2)
+    size = os.path.getsize(wav)
+    sc.log_receipt("walkie-capture", {
+        "file": os.path.basename(wav), "seconds": seconds,
+        "bytes": size})
+    return out({"ok": True, "verb": "capture", "file": wav,
+                "bytes": size})
+
+
+def cmd_inbox():
+    sd = os.path.join(seat_dir(), "inbox")
+    items = []
+    if os.path.isdir(sd):
+        for f in sorted(os.listdir(sd)):
+            if f.endswith(".pcm"):
+                n = os.path.getsize(os.path.join(sd, f))
+                items.append({
+                    "file": f, "pcm_bytes": n, "frames": pcm_frames(n),
+                    "seconds": round(n / (RATE * 2), 2),
+                    "wav": f[:-4] + ".wav"})
+    return out({"ok": True, "verb": "inbox", "bursts": items,
+                "count": len(items)})
+
+
+def cmd_status():
+    code, status = run_core(core_args(["status"]))
+    blocks = {"call.open": 0, "walkie.frame": 0, "call.close": 0}
+    raw = os.path.join(sc.plugin_state_dir(), "streams", "walkie",
+                       "raw.jsonl")
+    total = 0
+    for env in sc.read_jsonl(raw):
+        total += 1
+        t = (env.get("block") or {}).get("type")
+        if t in blocks:
+            blocks[t] += 1
+    return out({"ok": True, "verb": "status",
+                "seat": status if status.get("ok") else None,
+                "stream": {"id": "walkie", "blocks": total,
+                           "by_type": blocks}})
+
+
+def cmd_receipts(n):
+    entries = [r for r in sc.read_jsonl(sc.receipts_path())
+               if str(r.get("kind", "")).startswith("walkie-")]
+    return out({"ok": True, "verb": "receipts",
+                "entries": entries[-n:], "count": len(entries)})
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.stderr.write(__doc__)
+        return 2
+    verb = argv[1]
+    rest = argv[2:]
+
+    def vals(flag):
+        return [rest[i + 1] for i in range(len(rest) - 1)
+                if rest[i] == flag]
+
+    def val(flag, default=None):
+        v = vals(flag)
+        return v[0] if v else default
+
+    if verb == "init":
+        return cmd_init(val("--seat-id", ""), val("--endpoint", ""))
+    if verb == "card":
+        return cmd_card()
+    if verb == "enroll" and rest:
+        return cmd_enroll(rest[0])
+    if verb == "seats":
+        return cmd_seats()
+    if verb == "presence":
+        return cmd_presence()
+    if verb == "serve":
+        return cmd_serve(vals("--send"), "--autoplay" in rest,
+                         val("--listen"))
+    if verb == "stop":
+        return cmd_stop()
+    if verb == "call" and rest:
+        return cmd_call(rest[0], vals("--send"), "--play" in rest,
+                        "--caption" in rest)
+    if verb == "capture":
+        return cmd_capture_run(int(val("--seconds", "3")),
+                               val("--out", "capture.wav"))
+    if verb == "inbox":
+        return cmd_inbox()
+    if verb == "status":
+        return cmd_status()
+    if verb == "receipts":
+        return cmd_receipts(int(rest[0]) if rest else 50)
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

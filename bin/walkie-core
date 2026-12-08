@@ -1,0 +1,6 @@
+#!/bin/sh
+# walkie-core - SOM-DOC-11170 Rex Walkie session core (Rust).
+# Thin wrapper over the crate binary in ../walkie/. Build it first:
+#   export PATH="$HOME/.cargo/bin:$PATH"
+#   cargo build --release --manifest-path "$(dirname "$0")/../walkie/Cargo.toml"
+exec "$(dirname "$0")/../walkie/target/release/walkie-core" "$@"

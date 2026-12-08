@@ -1,1 +1,44 @@
-{"author": "SoMaCoSF", "barWidget": {"aliases": ["rex"], "allowMultiple": false, "category": "Work", "defaultSection": "right", "defaults": {"refreshIntervalSec": 30}, "description": "Rex server state: session count and programs blocked waiting for you. Click summons the Rex panel.", "displayName": "Rex", "schema": [{"defaultValue": 30, "key": "refreshIntervalSec", "label": "Refresh interval (seconds)", "max": 900, "min": 15, "step": 15, "type": "integer"}]}, "description": "The Omarchy interface to the Rex server (Superlogical Rex, the multiplexer for all work): server state, sessions/windows/blocks, spawning any block the server can make (terminal, files, tunnel, onboarding \u2014 enumerated live from block_creator.list), a directory browser and per-block API inspector, terminal screens with input, the cross-session program-status board (OSC 7501), per-session and per-block program resume (OSC 7577 \u2014 the record each terminal would resume after a restart, its trust verdict, secret-bearing arguments masked), and a Settings seat carrying the server's connection config (built-in Tailscale: state, sign-in link, enable/disable behind a two-tap confirm). The panel drives the server over the server's own socket protocol via bin/rex-bridge (a small Rust client of rex.control.v1), with the rex CLI as fallback; it never starts or stops the server. It carries destructive actions (destroy session, close block) behind an in-panel two-tap confirm. A Logs seat pins the restart standup statement (composed on every detected restart: prior state, restored state, the Tailscale check outcome, resume verdicts, unknowns; also written to imbuuid-mem through mem-add when the box carries it) over the plugin's append-only receipts log and the server's own masked log tail; and the restart guard makes the Tailscale check part of any server restart \u2014 a leg the restart lost is restored and verified, a deliberate disable is never undone, and its header runs maroon per the panel capability color law. A layer-stream seat (v0.5.0, SOM-DOC-11167) multiplexes data layers as rex.control.v1 stream blocks: bin/rex-stream publishes records to an append-only stream, shapes them in the pipe through rustgis-geohex (display-neutral geohex seating), and serves subscribers whose layer toggle is a receipted subscribe act.", "entryPoints": {"barWidget": "BarWidget.qml", "panel": "Panel.qml", "service": "Service.qml"}, "id": "somacomarchy.rex", "keepLoaded": true, "kinds": ["service", "bar-widget", "panel"], "license": "Apache-2.0", "name": "Rex", "schemaVersion": 1, "version": "0.5.0"}
+{
+ "author": "SoMaCoSF",
+ "barWidget": {
+  "aliases": [
+   "rex"
+  ],
+  "allowMultiple": false,
+  "category": "Work",
+  "defaultSection": "right",
+  "defaults": {
+   "refreshIntervalSec": 30
+  },
+  "description": "Rex server state: session count and programs blocked waiting for you. Click summons the Rex panel.",
+  "displayName": "Rex",
+  "schema": [
+   {
+    "defaultValue": 30,
+    "key": "refreshIntervalSec",
+    "label": "Refresh interval (seconds)",
+    "max": 900,
+    "min": 15,
+    "step": 15,
+    "type": "integer"
+   }
+  ]
+ },
+ "description": "The Omarchy interface to the Rex server (Superlogical Rex, the multiplexer for all work): server state, sessions/windows/blocks, spawning any block the server can make (terminal, files, tunnel, onboarding — enumerated live from block_creator.list), a directory browser and per-block API inspector, terminal screens with input, the cross-session program-status board (OSC 7501), per-session and per-block program resume (OSC 7577 — the record each terminal would resume after a restart, its trust verdict, secret-bearing arguments masked), and a Settings seat carrying the server's connection config (built-in Tailscale: state, sign-in link, enable/disable behind a two-tap confirm). The panel drives the server over the server's own socket protocol via bin/rex-bridge (a small Rust client of rex.control.v1), with the rex CLI as fallback; it never starts or stops the server. It carries destructive actions (destroy session, close block) behind an in-panel two-tap confirm. A Logs seat pins the restart standup statement (composed on every detected restart: prior state, restored state, the Tailscale check outcome, resume verdicts, unknowns; also written to imbuuid-mem through mem-add when the box carries it) over the plugin's append-only receipts log and the server's own masked log tail; and the restart guard makes the Tailscale check part of any server restart — a leg the restart lost is restored and verified, a deliberate disable is never undone, and its header runs maroon per the panel capability color law. A layer-stream seat (v0.5.0, SOM-DOC-11167) multiplexes data layers as rex.control.v1 stream blocks: bin/rex-stream publishes records to an append-only stream, shapes them in the pipe through rustgis-geohex (display-neutral geohex seating), and serves subscribers whose layer toggle is a receipted subscribe act. A walkie seat (v0.6.0, SOM-DOC-11170) adds PQ-encrypted voice channels between the founder's own seats: bin/rex-walkie drives bin/walkie-core (pqbind dual-contribution call setup, pin-before-trust enrollment, uniform refusal) and seals each call's media record through pqstream's CeremonyBook::establish channel, its direction lines riding the layer-stream grammar as walkie.frame blocks; capture/playback use the box's PipeWire path and live STT captions ride the Conversation dictate verb. Video is a channel class in the grammar from day one; the media lane is designed, not yet carried.",
+ "entryPoints": {
+  "barWidget": "BarWidget.qml",
+  "panel": "Panel.qml",
+  "service": "Service.qml"
+ },
+ "id": "somacomarchy.rex",
+ "keepLoaded": true,
+ "kinds": [
+  "service",
+  "bar-widget",
+  "panel"
+ ],
+ "license": "Apache-2.0",
+ "name": "Rex",
+ "schemaVersion": 1,
+ "version": "0.6.0"
+}

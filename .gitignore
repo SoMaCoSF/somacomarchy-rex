@@ -2,3 +2,4 @@
 __pycache__/
 bridge/target/
 bin/rex-bridge
+walkie/target/
