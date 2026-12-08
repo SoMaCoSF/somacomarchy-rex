@@ -6,6 +6,7 @@
 # (v0.4.0 resume verb: SOM-DOC-11140)
 # (v0.4.1 receipts logging + log verbs: SOM-DOC-11142)
 # (Walkie seat verbs: SOM-DOC-11179)
+# (Control bar verbs: SOM-DOC-11182)
 #
 # Every panel action runs through this script, over the probe's
 # transport: bin/rex-bridge (the server's own socket protocol)
@@ -185,7 +186,7 @@ READ_VERBS = frozenset({
     "server", "sessions", "board", "screen", "procs", "status",
     "resume", "creators", "describe-block", "list-dir",
     "tunnel-info", "block-state", "server-config", "server-log",
-    "receipts", "walkie-read"})
+    "receipts", "walkie-read", "bar-read"})
 
 
 def receipt_detail(verb, args):
@@ -238,6 +239,10 @@ def receipt_detail(verb, args):
             except Exception:
                 detail["arg_keys"] = []
         return detail
+    if verb in ("panel-summon", "panel-hide") and args:
+        return {"panel": args[0]}
+    if verb in ("desk-up", "desk-down"):
+        return {"desk": args[0] if args else "ando"}
     if verb == "list-dir" and len(args) >= 2:
         return {"session_id": args[0], "block_id": args[1],
                 "path": mask(args[2]) if len(args) >= 3 else None}
@@ -571,6 +576,242 @@ def walkie_video_leave():
         time.sleep(0.2)
     return out({"ok": True, "video": {"ended": True}})
 
+# ------------------------------------------------------------------
+# Control bar (SOM-DOC-11182). The panel's persistent bottom bar:
+# one composed read (bar-read) and the acts its buttons fire.
+# Panel titles are the panels' FloatingWindow titles, surveyed
+# from their Panel.qml files / the 11174 bridge mapping (manager's
+# window title is "Somacomarchy", imbuuid-mem's is "Memory").
+# ------------------------------------------------------------------
+
+BAR_PANELS = [
+    ("cli", "somacomarchy.cli", "CLI"),
+    ("container", "somacomarchy.container", "Container"),
+    ("conversation", "somacomarchy.conversation", "Conversation"),
+    ("forma", "somacomarchy.forma", "Forma"),
+    ("hexapex", "somacomarchy.hexapex", "Hexapex"),
+    ("imbuuid-mem", "somacomarchy.imbuuid-mem", "Memory"),
+    ("main", "somacomarchy.main", "Main"),
+    ("manager", "somacomarchy.manager", "Somacomarchy"),
+    ("preflight", "somacomarchy.preflight", "Preflight"),
+    ("removeyourdata", "somacomarchy.removeyourdata",
+     "Remove Your Data"),
+    ("rex", "somacomarchy.rex", "Rex"),
+    ("tessera", "somacomarchy.tessera", "Tessera"),
+    ("widgets", "somacomarchy.widgets", "Widgets"),
+]
+BAR_PANEL_MAP = {short: (pid, title) for short, pid, title in BAR_PANELS}
+
+
+def _bar_env():
+    env = dict(os.environ)
+    if not env.get("OMARCHY_PATH") and os.path.isdir("/usr/share/omarchy"):
+        env["OMARCHY_PATH"] = "/usr/share/omarchy"
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+    return env
+
+
+def _extract_json(text):
+    if not text:
+        return None
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except Exception:
+        pass
+    for opener in ("{", "["):
+        idx = text.find(opener)
+        if idx >= 0:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(text[idx:])
+                return obj
+            except Exception:
+                continue
+    return None
+
+
+def _run_external(argv, timeout=10):
+    """Run one external command. Returns (rc|None, obj|None, err)."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=timeout, env=_bar_env())
+    except subprocess.TimeoutExpired:
+        return None, None, "timed out"
+    except Exception as exc:
+        return None, None, str(exc)
+    obj = _extract_json(proc.stdout or "")
+    return proc.returncode, obj, (proc.stderr or "").strip()
+
+
+def _list_plugins():
+    rc, obj, err = _run_external(["omarchy-shell", "shell", "listPlugins"],
+                                 timeout=10)
+    if not isinstance(obj, list):
+        return None, (err or "listPlugins unreadable")
+    return obj, None
+
+
+def _open_titles():
+    rc, obj, err = _run_external(["hyprctl", "clients", "-j"], timeout=8)
+    if not isinstance(obj, list):
+        return None, (err or "hyprctl clients unreadable")
+    titles = set()
+    for c in obj:
+        if isinstance(c, dict) and c.get("title"):
+            titles.add(str(c["title"]))
+    return titles, None
+
+
+def _desk_bin():
+    cand = os.environ.get("REX_DESK_BIN")
+    if cand:
+        return cand
+    return os.path.join(_here, "rex-desk")
+
+
+def _run_desk(argv, timeout=30):
+    rc, obj, err = _run_external([_desk_bin()] + argv, timeout=timeout)
+    return rc, obj, err
+
+
+def bar_read():
+    bar = {}
+    # desk leg
+    rc, desk_obj, derr = _run_desk(["probe", "ando"], timeout=15)
+    if isinstance(desk_obj, dict):
+        bar["desk"] = desk_obj
+    else:
+        bar["desk"] = {"error": derr or "rex-desk probe unreadable"}
+    # panels + blip legs share listPlugins
+    plugins, perr = _list_plugins()
+    titles, terr = _open_titles()
+    if plugins is None:
+        bar["panels"] = {"error": perr}
+        bar["blip"] = {"installed": False, "enabled": None, "error": perr}
+    else:
+        by_id = {}
+        for e in plugins:
+            if isinstance(e, dict) and e.get("id"):
+                by_id[e["id"]] = e
+        panels = []
+        for short, pid, title in BAR_PANELS:
+            entry = by_id.get(pid) or {}
+            panels.append({
+                "id": short, "plugin_id": pid, "title": title,
+                "enabled": (bool(entry["enabled"])
+                            if "enabled" in entry else None),
+                "open": (title in titles) if titles is not None else False,
+            })
+        if titles is None:
+            bar["panels_error"] = terr
+        bar["panels"] = panels
+        blip = by_id.get("nixfred.blip")
+        if blip is None:
+            bar["blip"] = {"installed": False, "enabled": None}
+        else:
+            bar["blip"] = {"installed": True,
+                           "enabled": (bool(blip["enabled"])
+                                       if "enabled" in blip else None)}
+    # walkie leg
+    try:
+        bar["walkie"] = walkie_read()
+    except Exception as exc:
+        bar["walkie"] = {"available": False, "error": str(exc)}
+    # ando mirror leg
+    mirror_path = os.path.join(_sc.plugin_state_dir(), "ando-standing.json")
+    try:
+        with open(mirror_path) as fh:
+            mirror = json.load(fh)
+        if isinstance(mirror, dict):
+            mirror = dict(mirror)
+            mirror["present"] = True
+            bar["ando"] = mirror
+        else:
+            bar["ando"] = {"present": False}
+    except FileNotFoundError:
+        bar["ando"] = {"present": False}
+    except Exception as exc:
+        bar["ando"] = {"present": False, "error": str(exc)}
+    return bar
+
+
+def panel_act(short, verb_word):
+    """verb_word: 'summon' or 'hide'. Witnessed via hyprctl titles."""
+    if short not in BAR_PANEL_MAP:
+        return fail("unknown panel: %s" % short)
+    pid, title = BAR_PANEL_MAP[short]
+    before, _ = _open_titles()
+    was_open = (title in before) if before is not None else None
+    rc, _obj, err = _run_external(
+        ["omarchy-shell", "shell", verb_word, pid], timeout=15)
+    # Witness after, polling briefly for the window to settle.
+    after = None
+    for _ in range(10):
+        after, _ = _open_titles()
+        if after is not None:
+            is_open = title in after
+            if verb_word == "summon" and is_open:
+                break
+            if verb_word == "hide" and not is_open:
+                break
+        time.sleep(0.2)
+    if after is None:
+        return out({"ok": False, "panel": short, "plugin_id": pid,
+                    "outcome": "error",
+                    "error": "hyprctl clients unreadable after %s" % verb_word})
+    is_open = title in after
+    if verb_word == "summon":
+        if was_open and is_open:
+            outcome = "already-open"
+        elif is_open:
+            outcome = "summoned"
+        else:
+            return out({"ok": False, "panel": short, "plugin_id": pid,
+                        "outcome": "error",
+                        "error": err or "panel did not open"})
+        return out({"ok": True, "panel": short, "plugin_id": pid,
+                    "outcome": outcome})
+    else:
+        if not was_open:
+            return out({"ok": True, "panel": short, "plugin_id": pid,
+                        "outcome": "not-open"})
+        if not is_open:
+            return out({"ok": True, "panel": short, "plugin_id": pid,
+                        "outcome": "hidden"})
+        return out({"ok": False, "panel": short, "plugin_id": pid,
+                    "outcome": "error",
+                    "error": err or "panel did not hide"})
+
+
+def desk_act(word):
+    rc, obj, err = _run_desk([word, "ando"], timeout=60)
+    if isinstance(obj, dict):
+        if "ok" not in obj:
+            obj = dict(obj, ok=(rc == 0))
+        return out(obj)
+    return fail(err or "rex-desk %s produced no answer" % word)
+
+
+def blip_open():
+    plugins, perr = _list_plugins()
+    if plugins is None:
+        return fail(perr or "listPlugins unreadable")
+    ids = {e.get("id") for e in plugins if isinstance(e, dict)}
+    if "nixfred.blip" not in ids:
+        return fail("blip is not installed on this machine")
+    try:
+        proc = subprocess.run(["omarchy-shell", "nixfred.blip", "app"],
+                              capture_output=True, text=True, timeout=15,
+                              env=_bar_env())
+    except Exception as exc:
+        return fail(str(exc))
+    if proc.returncode != 0:
+        return fail((proc.stderr or "").strip()
+                    or "omarchy-shell nixfred.blip app failed")
+    return out({"ok": True, "blip": {"opened": True,
+                                     "reply": (proc.stdout or "").strip()[:200]}})
+
 
 def spawn_tail(rest):
     """Spawn trailing args -> (label, options|None). The first
@@ -771,6 +1012,18 @@ def main(argv):
             entries, path = _probe.read_receipts(limit)
             return out({"ok": True, "source": path,
                         "entries": entries, "count": len(entries)})
+        if verb == "bar-read":
+            return out({"ok": True, "bar": bar_read()})
+        if verb == "panel-summon" and len(args) == 1:
+            return panel_act(args[0], "summon")
+        if verb == "panel-hide" and len(args) == 1:
+            return panel_act(args[0], "hide")
+        if verb == "desk-up":
+            return desk_act("up")
+        if verb == "desk-down":
+            return desk_act("down")
+        if verb == "blip-open":
+            return blip_open()
         if verb == "walkie-read":
             return out({"ok": True, "walkie": walkie_read()})
         if verb == "walkie-call" and len(args) >= 1:

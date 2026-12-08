@@ -151,7 +151,7 @@ Item {
   readonly property bool busy: actProcess.running || screenProcess.running
     || procsProcess.running || statusProcess.running
     || resumeProcess.running || blocksProcess.running
-    || logsProcess.running
+    || logsProcess.running || barProcess.running
     || updateCheckProcess.running || pluginUpdateProcess.running
 
   // Every terminal block on the server, flattened for the picker
@@ -256,6 +256,7 @@ Item {
     probe.active = true
     probe.refresh()
     root.loadUiState()
+    root.refreshBar()
   }
 
   // Host-initiated close (`shell hide`): flip visibility without
@@ -350,6 +351,10 @@ Item {
       // refusal is receipted in the walkie log) — re-read it.
       if (op.indexOf("walkie-") === 0 && root.activeTab === "walkie")
         root.refreshWalkie()
+      if (op === "panel-summon" || op === "panel-hide"
+          || op === "desk-up" || op === "desk-down"
+          || op === "blip-open")
+        root.refreshBar()
       return
     }
     if (op === "create-session")
@@ -396,6 +401,21 @@ Item {
       root.notice = "video escalation started — the bridge is hosting; this seat shows its phase as it moves"
     else if (op === "walkie-video-leave")
       root.notice = "video session ended"
+    else if (op === "panel-summon")
+      root.notice = "panel " + String(r.panel || "") + ": " + String(r.outcome || "")
+    else if (op === "panel-hide")
+      root.notice = "panel " + String(r.panel || "") + ": " + String(r.outcome || "")
+    else if (op === "desk-up")
+      root.notice = "desk up answered — ok: " + String(r.ok)
+    else if (op === "desk-down")
+      root.notice = "desk down answered — ok: " + String(r.ok)
+    else if (op === "blip-open")
+      root.notice = "blip opened through its own IPC door"
+    if (op === "panel-summon" || op === "panel-hide"
+        || op === "desk-up" || op === "desk-down"
+        || op === "blip-open" || op === "walkie-call"
+        || op === "walkie-video-start" || op === "walkie-video-leave")
+      root.refreshBar()
     probe.refresh()
     if (root.activeTab === "terminal") root.refreshTerminal()
     if (root.activeTab === "walkie") root.refreshWalkie()
@@ -1123,6 +1143,113 @@ Item {
     return bits.join("  ·  ")
   }
 
+  // ------------------------------------------------------------
+  // Control bar (SOM-DOC-11182): the persistent bottom bar. Its
+  // standing comes from bin/rex-act bar-read (barProcess), read
+  // when the panel is shown and after every bar act; its buttons
+  // fire the bar verbs through the same runAct process as every
+  // other act, and the video send rides the Walkie seat's own
+  // two-tap arm (armOrFire "walkie-invite") — no second arm.
+
+  property var barRead: null
+
+  function refreshBar() {
+    if (barProcess.running) return
+    barProcess.command = [root.actPath, "bar-read"]
+    barProcess.running = true
+  }
+
+  function applyBar(text) {
+    var r = null
+    try { r = JSON.parse(String(text || "")) } catch (e) { r = null }
+    if (r && r.ok === true) root.barRead = r.bar || null
+  }
+
+  function barVideoPhrase() {
+    var w = root.barRead ? root.barRead.walkie : null
+    if (!w) return "video: —"
+    if (w.video && w.video.session) return "video: LIVE"
+    var b = w.bridge || {}
+    if (!b.configured) return "video: no gateway"
+    if (b.gate !== "on") return "video: gate off"
+    return "video: live-ready"
+  }
+
+  function barVideoCanFire() {
+    var w = root.barRead ? root.barRead.walkie : null
+    if (!w || !w.bridge) return false
+    return !!w.bridge.configured && w.bridge.gate === "on"
+  }
+
+  function barMirrorAge() {
+    var a = root.barRead ? root.barRead.ando : null
+    if (!a || !a.present) return "no mirror"
+    if (!a.composed_at) return "mirror age —"
+    var t = Date.parse(String(a.composed_at))
+    if (isNaN(t)) return "mirror age —"
+    var mins = Math.max(0, Math.floor((Date.now() - t) / 60000))
+    if (mins < 1) return "mirror just now"
+    if (mins < 60) return "mirror " + mins + "m old"
+    return "mirror " + Math.floor(mins / 60) + "h old"
+  }
+
+  function barStandingLine() {
+    var b = root.barRead
+    if (!b) return "control bar: reading…"
+    var bits = []
+    var d = b.desk || {}
+    if (d.error) bits.push("desk —")
+    else if (d.desk_state && d.desk_state.up)
+      bits.push("desk up@station "
+        + String((d.station || {}).current !== undefined
+            && (d.station || {}).current !== null
+          ? (d.station || {}).current : "?"))
+    else bits.push("desk down")
+    if (b.panels && b.panels.length !== undefined) {
+      var open = 0
+      for (var i = 0; i < b.panels.length; i++)
+        if (b.panels[i].open) open++
+      bits.push("panels " + open + "/" + b.panels.length + " open")
+    } else bits.push("panels —")
+    var w = b.walkie || {}
+    if (w.error && !w.stream) bits.push("walkie —")
+    else bits.push("walkie stream "
+      + String(((w.stream || {}).blocks !== undefined)
+        ? (w.stream || {}).blocks : "—"))
+    bits.push(root.barVideoPhrase())
+    var bl = b.blip || {}
+    if (!bl.installed) bits.push("blip absent")
+    else bits.push(bl.enabled ? "blip seated" : "blip seated-disabled")
+    var a = b.ando || {}
+    bits.push(a.present && a.feed_revision !== undefined
+      ? "feed rev " + String(a.feed_revision) : "feed —")
+    var subs = []
+    var sl = a.subscriptions || []
+    for (var j = 0; j < sl.length; j++)
+      if (sl[j].active) subs.push(String(sl[j].id || "?"))
+    bits.push("subscriptions: " + (subs.length ? subs.join(", ") : "none"))
+    bits.push(root.barMirrorAge())
+    return bits.join("  ·  ")
+  }
+
+  function barTogglePanel(panel) {
+    if (!panel) return
+    if (panel.open)
+      root.runAct("panel-hide", ["panel-hide", String(panel.id)])
+    else
+      root.runAct("panel-summon", ["panel-summon", String(panel.id)])
+  }
+
+  function barBlip() {
+    var bl = root.barRead ? root.barRead.blip : null
+    if (bl && !bl.installed) {
+      root.notice = "blip is not installed on this machine"
+      return
+    }
+    root.runAct("blip-open", ["blip-open"])
+  }
+
+
   Probe {
     id: probe
     intervalSec: 5
@@ -1235,6 +1362,15 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: function (text) { root.applyWalkie(text) }
+    }
+  }
+
+  Process {
+    id: barProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: function (text) { root.applyBar(text) }
     }
   }
 
@@ -1386,7 +1522,7 @@ Item {
 
           Text {
             Layout.fillWidth: true
-            text: "Destructive actions aboard: destroy session and close block. The Settings seat changes the server's connection config (built-in Tailscale on/off, sign-in link). The Walkie seat's video escalation sends a FaceTime invitation to the person you name. Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel."
+            text: "Destructive actions aboard: destroy session and close block. The Settings seat changes the server's connection config (built-in Tailscale on/off, sign-in link). The Walkie seat's video escalation sends a FaceTime invitation to the person you name. Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel. The control bar at the bottom adds panel summons and desk composition (desk up/down, every fleet panel, Blip) — plain taps that witness their own outcome."
             color: root.maroon
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
@@ -3279,6 +3415,137 @@ Item {
                     elide: Text.ElideRight
                   }
                 }
+              }
+            }
+          }
+
+
+          // --------------------------------------------------
+          // CONTROL BAR (SOM-DOC-11182): persistent, under every
+          // seat. Standing from bar-read; every button a real
+          // verb; gated acts carry their gate on the face.
+          GroupBox {
+            Layout.fillWidth: true
+            title: "Control bar"
+
+            ColumnLayout {
+              anchors.fill: parent
+              spacing: Style.space(6)
+
+              Text {
+                Layout.fillWidth: true
+                text: root.barStandingLine()
+                color: Color.foreground
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+
+              Text {
+                text: "Desk"
+                color: Qt.darker(Color.foreground, 1.4)
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+                Button {
+                  text: "Desk up"
+                  enabled: !actProcess.running
+                  onClicked: root.runAct("desk-up", ["desk-up"])
+                }
+                Button {
+                  text: "Desk down"
+                  enabled: !actProcess.running
+                  onClicked: root.runAct("desk-down", ["desk-down"])
+                }
+              }
+
+              Text {
+                text: "Launch"
+                color: Qt.darker(Color.foreground, 1.4)
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Flow {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+                Repeater {
+                  model: root.barRead && root.barRead.panels
+                    && root.barRead.panels.length !== undefined
+                    ? root.barRead.panels : []
+                  delegate: Button {
+                    required property var modelData
+                    text: String(modelData.id || "?")
+                    font.bold: !!modelData.open
+                    enabled: !actProcess.running
+                    onClicked: root.barTogglePanel(modelData)
+                  }
+                }
+              }
+
+              Text {
+                text: "Walkie"
+                color: Qt.darker(Color.foreground, 1.4)
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Flow {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+                Repeater {
+                  model: root.barRead && root.barRead.walkie
+                    ? (root.barRead.walkie.peers || []) : []
+                  delegate: Button {
+                    required property var modelData
+                    text: "Call " + String(modelData.seat_id || "?")
+                    enabled: !actProcess.running
+                    onClicked: root.walkieCallPeer(String(modelData.seat_id || ""))
+                  }
+                }
+              }
+              RowLayout {
+                Layout.fillWidth: true
+                spacing: Style.space(6)
+                TextField {
+                  id: barVideoTargetField
+                  Layout.fillWidth: true
+                  placeholderText: "phone or email for the video invitation"
+                }
+                Button {
+                  text: root.armed("walkie-invite", barVideoTargetField.text.trim(), "")
+                    ? "Tap again — send the FaceTime invitation to " + barVideoTargetField.text.trim()
+                    : root.barVideoCanFire()
+                      ? "Video start"
+                      : "Video start — " + (root.barVideoPhrase() === "video: gate off" ? "gate off" : root.barVideoPhrase() === "video: no gateway" ? "no gateway" : "not ready")
+                  enabled: !actProcess.running
+                  onClicked: {
+                    videoTargetField.text = barVideoTargetField.text
+                    root.armOrFire("walkie-invite", barVideoTargetField.text.trim(), "")
+                  }
+                }
+                Button {
+                  text: "End video"
+                  visible: !!(root.barRead && root.barRead.walkie
+                    && root.barRead.walkie.video
+                    && root.barRead.walkie.video.session)
+                  enabled: !actProcess.running
+                  onClicked: root.walkieLeave()
+                }
+              }
+
+              Text {
+                text: "Blip"
+                color: Qt.darker(Color.foreground, 1.4)
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Button {
+                text: root.barRead && root.barRead.blip
+                  && !root.barRead.blip.installed
+                  ? "Blip — not installed" : "Blip"
+                enabled: !actProcess.running
+                onClicked: root.barBlip()
               }
             }
           }

@@ -177,6 +177,30 @@ in three parts:
   (SOM-DOC-11143), for which this statement is the reference
   shape.
 
+## The control bar (v0.7.2)
+
+A persistent bar at the bottom of the panel, under every seat.
+Its standing line is composed by one read — `bin/rex-act
+bar-read` — from the desk probe (`bin/rex-desk probe`), the
+fleet panels (the shell's `listPlugins` plus the compositor's
+window titles), the walkie read model, Blip's registry standing,
+and the Ando standing mirror
+(`<plugin state dir>/ando-standing.json`; absent is a normal
+state, shown as "no mirror"). Every leg degrades in its own
+place on the line.
+
+Its buttons actuate, through `bin/rex-act`: **Desk up / Desk
+down** (delegated to `bin/rex-desk`), one **summon/hide toggle**
+per allowlisted fleet panel (witnessed by window title), a
+**Call** button per enrolled walkie peer, the **video
+escalation** (the Walkie seat's own two-tap arm — the gate
+state stands on the button's face), **End video** while a
+session is live, and **Blip** through Blip's own IPC door
+(`omarchy-shell nixfred.blip app`) — when Blip is not installed
+the button says so and the verb fails honestly. After every
+bar act the bar re-reads, and the act's outcome lands in the
+panel notice. (SOM-DOC-11182.)
+
 ## Destructive actions — read this first
 
 This panel can **destroy a session** and **close a block**. Per
