@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11167 | somacomarchy.rex | SoMaCoSF
+"""rex-stream: the layer-stream seat (SOM-DOC-11167).
+
+Thesis under test: a data layer reaches a display by being
+multiplexed like any other Rex/widget stream; a shaper shapes
+records display-neutrally in the pipe; displays subscribe.
+
+Three seats, one verb binary (the rex-act pattern):
+
+  PRODUCER
+    rex-stream publish <topics.json>
+        Append a stream.open block + one topic.raw envelope per
+        record in the emission file. Receipt: stream-publish.
+    rex-stream append-one <record.json>
+        Append a single topic.raw envelope (the live tail).
+        Receipt: stream-append.
+
+  SHAPER (rustgis-geohex seated as a stream verb)
+    rex-stream shape
+        Read the raw log; validate each record (rejections named
+        by id + reason); run the accumulated valid set through
+        rustgis-geohex emit (assign level 6, the globe's seating
+        grammar) against stream/cities.json; append topic.shaped
+        envelopes for records whose shaped form is new or changed.
+        Receipt: stream-shape {in, out_new, rejected, watermark}.
+
+  SUBSCRIBER (the panel seat)
+    rex-stream subscribe | unsubscribe
+        The layer toggle. Both are acts; both are receipted.
+    rex-stream sync
+        Apply shaped envelopes past the subscription watermark
+        to render.json and advance the watermark. Refused (and
+        receipted) while unsubscribed — the flow stops.
+    rex-stream render
+        Print the subscriber's current render (what a display
+        shows): count, watermark, records by heat with cell ids.
+    rex-stream status
+        Cold readback of all three seats + counts.
+    rex-stream receipts [n]
+        The stream-* tail of the plugin receipts log.
+
+The shaper binary resolves via $RUSTGIS_GEOHEX_BIN, then
+~/.local/bin/rustgis-geohex, then PATH. Exit 0 on every handled
+path; exit 2 only for bad usage. One JSON object on stdout.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stream_common as sc  # noqa: E402
+
+ASSIGN_LEVEL = 6
+REQUIRED = ("id", "city", "topic", "gloss", "source_url")
+
+
+def out(obj):
+    print(json.dumps(obj))
+    return 0
+
+
+# ------------------------------------------------------------------
+# producer
+# ------------------------------------------------------------------
+
+def cmd_publish(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    data = json.loads(raw.decode("utf-8"))
+    records = data.get("topics") or data.get("records") or []
+    rp = sc.raw_path()
+    sc.append_envelope(rp, sc.STREAM_ID, {
+        "type": "stream.open", "source": os.path.basename(path),
+        "source_sha256": sc.sha256_bytes(raw),
+        "declared_count": len(records),
+        "emission": data.get("emission"),
+        "anchor_grade": (data.get("geohex") or {}).get("anchor_grade")})
+    last = None
+    for rec in records:
+        last = sc.append_envelope(rp, sc.STREAM_ID,
+                                  {"type": "topic.raw", "record": rec})
+    watermark = last["seq"] if last else 0
+    sc.log_receipt("stream-publish", {
+        "stream": sc.STREAM_ID, "emitted": len(records),
+        "watermark": watermark,
+        "source_sha256": sc.sha256_bytes(raw)[:16]})
+    return out({"ok": True, "verb": "publish", "stream": sc.STREAM_ID,
+                "emitted": len(records), "watermark": watermark})
+
+
+def cmd_append_one(path):
+    with open(path) as fh:
+        rec = json.load(fh)
+    env = sc.append_envelope(sc.raw_path(), sc.STREAM_ID,
+                             {"type": "topic.raw", "record": rec})
+    sc.log_receipt("stream-append", {
+        "stream": sc.STREAM_ID, "record_id": rec.get("id"),
+        "watermark": env["seq"]})
+    return out({"ok": True, "verb": "append-one", "stream": sc.STREAM_ID,
+                "record_id": rec.get("id"), "watermark": env["seq"]})
+
+
+# ------------------------------------------------------------------
+# shaper
+# ------------------------------------------------------------------
+
+def geohex_bin():
+    cand = os.environ.get("RUSTGIS_GEOHEX_BIN")
+    if cand and os.path.exists(cand):
+        return cand
+    home = os.path.join(os.path.expanduser("~"), ".local", "bin",
+                        "rustgis-geohex")
+    if os.path.exists(home):
+        return home
+    return shutil.which("rustgis-geohex")
+
+
+def validate(rec, cities):
+    """None if the record may be shaped, else the rejection reason."""
+    for field in REQUIRED:
+        if not rec.get(field):
+            return f"missing field: {field}"
+    if not isinstance(rec.get("heat"), (int, float)):
+        return "missing field: heat"
+    if not (rec.get("heat_basis") or rec.get("heat_method")):
+        return "missing field: heat_basis"
+    if rec.get("city") not in cities:
+        return f"city not in cities file: {rec.get('city')}"
+    return None
+
+
+def cmd_shape():
+    binary = geohex_bin()
+    if not binary:
+        return out({"ok": False, "verb": "shape",
+                    "error": "rustgis-geohex binary not found "
+                             "(RUSTGIS_GEOHEX_BIN, ~/.local/bin, PATH)"})
+    with open(sc.CITIES_PATH) as fh:
+        cities = {c["city"] for c in json.load(fh)}
+    raw_envs = sc.read_jsonl(sc.raw_path())
+    records, rejected, seen = [], [], set()
+    for env in raw_envs:
+        block = env.get("block") or {}
+        if block.get("type") != "topic.raw":
+            continue
+        rec = block.get("record") or {}
+        rid = rec.get("id")
+        if rid in seen:  # a re-publish restates; shape the latest
+            records = [r for r in records if r.get("id") != rid]
+        seen.add(rid)
+        reason = validate(rec, cities)
+        if reason:
+            rejected.append({"id": rid, "reason": reason})
+        else:
+            records.append(rec)
+    state_path = os.path.join(sc.stream_dir(), "shaped-state.json")
+    state = sc.load_json(state_path, {})
+    out_new = 0
+    epoch = state.get("__epoch__", 0) + 1
+    if records:
+        with tempfile.TemporaryDirectory() as td:
+            topics_path = os.path.join(td, "topics.json")
+            with open(topics_path, "w") as fh:
+                json.dump({"records": records}, fh)
+            out_dir = os.path.join(td, "out")
+            proc = subprocess.run(
+                [binary, "emit", "--cities", sc.CITIES_PATH,
+                 "--topics", topics_path, "--out", out_dir,
+                 "--assign-level", str(ASSIGN_LEVEL)],
+                capture_output=True, text=True)
+            if proc.returncode != 0:
+                return out({"ok": False, "verb": "shape",
+                            "error": f"geohex emit failed: "
+                                     f"{proc.stderr.strip()[:300]}"})
+            with open(os.path.join(out_dir, "assignments.json")) as fh:
+                afile = json.load(fh)
+        for asg in afile.get("assignments") or []:
+            rid = asg.get("id")
+            digest = sc.sha256_bytes(
+                json.dumps(asg, sort_keys=True).encode())[:16]
+            if state.get(rid, {}).get("digest") == digest:
+                continue
+            sc.append_envelope(sc.shaped_path(), sc.STREAM_ID, {
+                "type": "topic.shaped", "record": asg,
+                "shell_index": afile.get("shell_index"),
+                "shell_name": afile.get("shell_name"),
+                "epoch": epoch})
+            state[rid] = {"digest": digest,
+                          "cell": (asg.get("cell") or {}).get("id")}
+            out_new += 1
+    state["__epoch__"] = epoch
+    sc.save_json(state_path, state)
+    shaped_envs = sc.read_jsonl(sc.shaped_path())
+    watermark = shaped_envs[-1]["seq"] if shaped_envs else 0
+    sc.log_receipt("stream-shape", {
+        "stream": sc.STREAM_ID, "in": len(seen), "valid": len(records),
+        "out_new": out_new, "rejected": rejected,
+        "watermark": watermark, "epoch": epoch})
+    return out({"ok": True, "verb": "shape", "stream": sc.STREAM_ID,
+                "in": len(seen), "valid": len(records),
+                "out_new": out_new, "rejected": rejected,
+                "watermark": watermark, "epoch": epoch})
+
+
+# ------------------------------------------------------------------
+# subscriber
+# ------------------------------------------------------------------
+
+def sub_path():
+    return os.path.join(sc.stream_dir(), "subscription.json")
+
+
+def render_path():
+    return os.path.join(sc.stream_dir(), "render.json")
+
+
+def cmd_subscribe():
+    sub = sc.load_json(sub_path(), {})
+    sub.update({"stream": sc.STREAM_ID, "subscribed": True,
+                "watermark": sub.get("watermark", 0),
+                "subscribed_at": sc.now_iso()})
+    sc.save_json(sub_path(), sub)
+    sc.log_receipt("stream-subscribe", {
+        "stream": sc.STREAM_ID, "watermark": sub["watermark"]})
+    return out({"ok": True, "verb": "subscribe", "stream": sc.STREAM_ID,
+                "watermark": sub["watermark"]})
+
+
+def cmd_unsubscribe():
+    sub = sc.load_json(sub_path(), {})
+    sub.update({"stream": sc.STREAM_ID, "subscribed": False,
+                "unsubscribed_at": sc.now_iso()})
+    sc.save_json(sub_path(), sub)
+    sc.log_receipt("stream-unsubscribe", {
+        "stream": sc.STREAM_ID, "watermark": sub.get("watermark", 0)})
+    return out({"ok": True, "verb": "unsubscribe",
+                "stream": sc.STREAM_ID,
+                "watermark": sub.get("watermark", 0)})
+
+
+def cmd_sync():
+    sub = sc.load_json(sub_path(), {})
+    if not sub.get("subscribed"):
+        sc.log_receipt("stream-sync-refused", {
+            "stream": sc.STREAM_ID, "reason": "not-subscribed",
+            "watermark": sub.get("watermark", 0)})
+        return out({"ok": False, "verb": "sync",
+                    "error": "not-subscribed",
+                    "watermark": sub.get("watermark", 0)})
+    render = sc.load_json(render_path(), {"records": {}})
+    have = render.get("records") or {}
+    wm = sub.get("watermark", 0)
+    received = 0
+    for env in sc.read_jsonl(sc.shaped_path()):
+        if env["seq"] <= wm:
+            continue
+        block = env.get("block") or {}
+        if block.get("type") == "topic.shaped":
+            rec = block["record"]
+            have[rec.get("id")] = {
+                "id": rec.get("id"), "topic": rec.get("topic"),
+                "gloss": rec.get("gloss"), "heat": rec.get("heat"),
+                "place": rec.get("place"),
+                "category": rec.get("category"),
+                "source_url": rec.get("source_url"),
+                "cell": (rec.get("cell") or {}).get("id"),
+                "shell_index": block.get("shell_index"),
+                "shell_name": block.get("shell_name")}
+            received += 1
+        wm = env["seq"]
+    render = {"stream": sc.STREAM_ID, "watermark": wm,
+              "count": len(have), "rendered_at": sc.now_iso(),
+              "records": have}
+    sc.save_json(render_path(), render)
+    sub["watermark"] = wm
+    sc.save_json(sub_path(), sub)
+    sc.log_receipt("stream-sync", {
+        "stream": sc.STREAM_ID, "received": received,
+        "watermark": wm, "rendered": len(have)})
+    return out({"ok": True, "verb": "sync", "stream": sc.STREAM_ID,
+                "received": received, "watermark": wm,
+                "rendered": len(have)})
+
+
+def cmd_render():
+    render = sc.load_json(render_path(), {})
+    recs = sorted((render.get("records") or {}).values(),
+                  key=lambda r: -(r.get("heat") or 0))
+    return out({"ok": True, "verb": "render", "stream": sc.STREAM_ID,
+                "watermark": render.get("watermark", 0),
+                "count": render.get("count", 0),
+                "records": recs})
+
+
+def cmd_status():
+    raw_envs = sc.read_jsonl(sc.raw_path())
+    shaped_envs = sc.read_jsonl(sc.shaped_path())
+    sub = sc.load_json(sub_path(), {})
+    render = sc.load_json(render_path(), {})
+    shapes = [r for r in sc.read_jsonl(sc.receipts_path())
+              if r.get("kind") == "stream-shape"]
+    last_shape = shapes[-1] if shapes else None
+    return out({
+        "ok": True, "verb": "status", "stream": sc.STREAM_ID,
+        "grammar": sc.GRAMMAR,
+        "producer": {"blocks": len(raw_envs),
+                     "watermark": raw_envs[-1]["seq"] if raw_envs else 0},
+        "shaper": {"blocks": len(shaped_envs),
+                   "watermark": shaped_envs[-1]["seq"] if shaped_envs else 0,
+                   "last": last_shape},
+        "subscriber": {"subscribed": bool(sub.get("subscribed")),
+                       "watermark": sub.get("watermark", 0),
+                       "rendered": render.get("count", 0)}})
+
+
+def cmd_receipts(n):
+    entries = [r for r in sc.read_jsonl(sc.receipts_path())
+               if str(r.get("kind", "")).startswith("stream-")]
+    return out({"ok": True, "verb": "receipts",
+                "entries": entries[-n:], "count": len(entries)})
+
+
+def main(argv):
+    if len(argv) < 2:
+        return 2
+    verb = argv[1]
+    if verb == "publish" and len(argv) == 3:
+        return cmd_publish(argv[2])
+    if verb == "append-one" and len(argv) == 3:
+        return cmd_append_one(argv[2])
+    if verb == "shape" and len(argv) == 2:
+        return cmd_shape()
+    if verb == "subscribe" and len(argv) == 2:
+        return cmd_subscribe()
+    if verb == "unsubscribe" and len(argv) == 2:
+        return cmd_unsubscribe()
+    if verb == "sync" and len(argv) == 2:
+        return cmd_sync()
+    if verb == "render" and len(argv) == 2:
+        return cmd_render()
+    if verb == "status" and len(argv) == 2:
+        return cmd_status()
+    if verb == "receipts" and len(argv) in (2, 3):
+        return cmd_receipts(int(argv[2]) if len(argv) == 3 else 50)
+    sys.stderr.write(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1,0 +1,12 @@
+[
+ {"city":"sonoma","lat":38.2919,"lon":-122.458},
+ {"city":"austin","lat":30.2672,"lon":-97.7431},
+ {"city":"newyork","lat":40.7128,"lon":-74.006},
+ {"city":"miami","lat":25.7617,"lon":-80.1918},
+ {"city":"chicago","lat":41.8781,"lon":-87.6298},
+ {"city":"sanfrancisco","lat":37.7749,"lon":-122.4194},
+ {"city":"losangeles","lat":34.0522,"lon":-118.2437},
+ {"city":"paris","lat":48.8566,"lon":2.3522},
+ {"city":"london","lat":51.5074,"lon":-0.1278},
+ {"city":"tokyo","lat":35.6762,"lon":139.6503}
+]
