@@ -31,8 +31,13 @@ import qs.Commons
 // Status (the cross-session OSC 7501 board, blocked first),
 // Logs (the restart standup pinned first, then the plugin's own
 // receipts log and the server's log tail, both read on open —
-// v0.4.1, SOM-DOC-11142), Settings (the server's connection
-// config — built-in Tailscale first — v0.3.0, SOM-DOC-11122).
+// v0.4.1, SOM-DOC-11142), Walkie (the walkie native in the
+// panel: PQ voice call state and per-peer calls with dictate
+// captions, the video class as a bridge escalation whose
+// gateway and FaceTime gate stand on the seat's face, and the
+// walkie receipts — SOM-DOC-11179), Settings (the server's
+// connection config — built-in Tailscale first — v0.3.0,
+// SOM-DOC-11122).
 // The active tab and the terminal selection persist through
 // bin/rex-state, so the panel reopens as it was left (panel
 // standard B3/B5).
@@ -44,7 +49,11 @@ import qs.Commons
 // disable). Its header therefore runs MAROON (the "?" badge), and
 // each such action defaults to human auth: a first tap arms it, a
 // second tap within five seconds fires it, and nothing
-// destructive or config-changing runs any other way.
+// destructive or config-changing runs any other way. The Walkie
+// seat adds one external send — a FaceTime invitation to a named
+// person, through the seat's bridge gateway — armed behind the
+// same two-tap confirm; ending a video session is a plain tap
+// (hanging up is the safe direction).
 // server.stop is excluded entirely — it is not a verb in
 // bin/rex-act, bin/rex-bridge refuses it, and it never will be in
 // this panel.
@@ -80,7 +89,7 @@ Item {
 
   // Tab seats.
   property string activeTab: "server"
-  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status", "logs", "settings"]
+  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status", "logs", "walkie", "settings"]
 
   // Settings seat state (v0.3.0): the freshest sign-in link a
   // ts-login reply carried. The probe's config is the standing
@@ -310,6 +319,7 @@ Item {
   function onTabShown(name) {
     if (name === "terminal") root.refreshTerminal()
     if (name === "logs") root.refreshLogs()
+    if (name === "walkie") root.refreshWalkie()
   }
 
   // ------------------------------------------------------------
@@ -336,6 +346,10 @@ Item {
     if (!r || r.ok !== true) {
       root.notice = "action failed: "
         + (r && r.error ? String(r.error) : "no answer from rex-act")
+      // A refused walkie act is state the seat should show (the
+      // refusal is receipted in the walkie log) — re-read it.
+      if (op.indexOf("walkie-") === 0 && root.activeTab === "walkie")
+        root.refreshWalkie()
       return
     }
     if (op === "create-session")
@@ -369,8 +383,22 @@ Item {
       root.notice = "tailscale disabled — the device keeps its sign-in for the next enable"
     else if (op === "write")
       root.notice = ""
+    else if (op === "walkie-call") {
+      root.walkieCall = r.call || null
+      var wc = r.call || {}
+      root.notice = "call " + String(wc.call || "")
+        + " — bind " + String(wc.bind || "?")
+        + " · sent " + String(wc.sent_frames || 0) + " frames"
+        + " · received " + String(wc.received_frames || 0)
+        + " · verify " + String(wc.verify || "?")
+    }
+    else if (op === "walkie-video-start")
+      root.notice = "video escalation started — the bridge is hosting; this seat shows its phase as it moves"
+    else if (op === "walkie-video-leave")
+      root.notice = "video session ended"
     probe.refresh()
     if (root.activeTab === "terminal") root.refreshTerminal()
+    if (root.activeTab === "walkie") root.refreshWalkie()
   }
 
   function createSession() {
@@ -504,6 +532,8 @@ Item {
         root.runAct("ts-login", ["ts-login"])
       else if (kind === "ts-disable")
         root.runAct("ts-disable", ["ts-disable"])
+      else if (kind === "walkie-invite")
+        root.walkieEscalate()
       return
     }
     root.confirmArm = { kind: kind, sessionId: sessionId,
@@ -936,6 +966,163 @@ Item {
     return out
   }
 
+  // ------------------------------------------------------------
+  // Walkie seat (SOM-DOC-11179): the walkie (SOM-DOC-11170) as
+  // a native panel citizen — voice call state, the video class
+  // as a bridge escalation (SOM-DOC-11177), and the walkie
+  // receipts. The read model arrives through bin/rex-act
+  // walkie-read when the seat is shown and after every walkie
+  // act — no background reads, like every other seat. While a
+  // video session is live the seat re-reads on a short timer,
+  // only while it is shown, so the phase on its face is fresh.
+
+  property var walkie: null
+  property var walkieCall: null
+  property bool walkieCaption: false
+  property string walkieService: ""
+
+  readonly property var wkSeat: root.walkie && root.walkie.seat
+    ? root.walkie.seat : null
+  readonly property var wkBridge: root.walkie
+    ? (root.walkie.bridge || null) : null
+  readonly property var wkVideo: root.walkie
+    ? (root.walkie.video || null) : null
+
+  function refreshWalkie() {
+    if (walkieProcess.running) return
+    walkieProcess.command = [root.actPath, "walkie-read"]
+    walkieProcess.running = true
+  }
+
+  function applyWalkie(text) {
+    var r = null
+    try { r = JSON.parse(String(text || "")) } catch (e) { r = null }
+    if (r && r.ok === true) {
+      root.walkie = r.walkie || null
+    } else {
+      root.notice = "walkie read failed: "
+        + (r && r.error ? String(r.error) : "no answer from rex-act")
+    }
+  }
+
+  function walkieCallPeer(seatId) {
+    var argv = ["walkie-call", seatId]
+    if (root.walkieCaption) argv.push("--caption")
+    root.runAct("walkie-call", argv)
+  }
+
+  function walkieEscalate() {
+    var target = videoTargetField.text.trim()
+    if (target === "") {
+      root.notice = "name the invitation's target first — a phone number or an email the gateway's iMessage can reach"
+      return
+    }
+    var argv = ["walkie-video-start", "--to", target]
+    if (root.walkieService !== "")
+      argv.push("--service", root.walkieService)
+    root.runAct("walkie-video-start", argv)
+  }
+
+  function walkieLeave() {
+    root.runAct("walkie-video-leave", ["walkie-video-leave"])
+  }
+
+  // The gateway's standing, on the seat's face in its own terms:
+  // unconfigured and gate-off are both refusals-in-waiting, and
+  // the seat says so before anyone taps Escalate.
+  function walkieGateLine() {
+    var b = root.wkBridge
+    if (!b) return ""
+    if (!b.configured)
+      return "No gateway configured — the video class refuses until one is set (bin/rex-walkie bridge configure). Voice is unaffected."
+    if (b.gate !== "on")
+      return "Gateway configured · FaceTime gate OFF in bridge.conf — invitations refuse until facetime=on."
+    return "Gateway configured · FaceTime gate ON — invitations are live. The call itself runs on the gateway's FaceTime, never through this panel."
+  }
+
+  function walkieVideoLine() {
+    var v = root.wkVideo
+    if (!v) return ""
+    if (v.session) {
+      var s = v.session
+      return "video live — phase " + String(s.phase || "starting")
+        + " · target " + String(s.target_sha256 || "?")
+        + " · since " + String(s.started || "")
+    }
+    if (v.last) {
+      var l = v.last
+      if (l.error)
+        return "last video attempt refused — " + String(l.error)
+      return "last video session ended · phase "
+        + String(l.phase || "?") + " · target "
+        + String(l.target_sha256 || "?")
+    }
+    return "no video session yet"
+  }
+
+  // One walkie receipt as one display line. Entries arrive
+  // shaped from the data layer (pins truncated, errors masked);
+  // the walkie log itself is metadata-only by construction —
+  // hashes, counts, seat ids; never audio, never a URL, never a
+  // transcript.
+  function walkieReceiptLine(e) {
+    var bits = [String(e.ts || "")]
+    var k = String(e.kind || "?")
+    if (k === "walkie-call") {
+      bits.push("call " + String(e.call || "")
+        + " · peer " + String(e.peer || "?")
+        + " · bind " + String(e.bind || "?")
+        + " · sent " + String(e.sent_frames || 0) + "f"
+        + " · received " + String(e.received_frames || 0) + "f"
+        + " · verify " + String(e.verify || "?"))
+      if (e.captioned) bits.push("captioned " + String(e.captioned))
+    } else if (k === "walkie-presence") {
+      var ps = e.peers || []
+      var pl = []
+      for (var i = 0; i < ps.length; i++)
+        pl.push(String(ps[i].seat_id || "?") + " "
+          + (ps[i].reachable
+            ? (ps[i].pin_match ? "reachable · pin ok"
+               : "reachable · PIN MISMATCH")
+            : "unreachable"))
+      bits.push("presence — " + (pl.length ? pl.join(", ") : "no peers"))
+    } else if (k === "walkie-bridge-invite") {
+      bits.push("video invite " + String(e.bridge || "")
+        + " · phases " + ((e.phases || []).join(" → ")))
+    } else if (k === "walkie-bridge-approved") {
+      bits.push("video guest approved · " + String(e.approved || 0))
+    } else if (k === "walkie-bridge-close") {
+      bits.push("video closed · " + String(e.duration_s || 0)
+        + "s · ended by " + String(e.ended_by || "?")
+        + " · approved " + String(e.approved || 0))
+    } else if (k === "walkie-bridge-refused") {
+      bits.push("video REFUSED · " + String(e.reason || "?")
+        + (e.stage ? " · at " + String(e.stage) : ""))
+    } else if (k === "walkie-bridge-configure") {
+      bits.push("gateway configured · gate " + String(e.gate || "?"))
+    } else if (k === "walkie-bridge-clear") {
+      bits.push("gateway configuration removed")
+    } else if (k === "walkie-bridge-error") {
+      bits.push("video ERROR · stage " + String(e.stage || "?")
+        + " · " + String(e.reason || e.code || ""))
+    } else if (k === "walkie-bridge-join") {
+      bits.push("video join · window " + String(e.window || "?"))
+    } else if (k === "walkie-bind") {
+      bits.push("bind ok · " + String(e.call || ""))
+    } else if (k === "walkie-bind-refused") {
+      bits.push("bind REFUSED · claimed " + String(e.claimed_seat || "?"))
+    } else if (k === "walkie-call-open") {
+      bits.push("call open · " + String(e.call || ""))
+    } else if (k === "walkie-call-close") {
+      bits.push("call close · verify " + String(e.verify || "?"))
+    } else if (k === "walkie-enroll") {
+      bits.push("enrolled " + String(e.seat || e.peer || "?"))
+    } else {
+      bits.push(k)
+    }
+    return bits.join("  ·  ")
+  }
+
   Probe {
     id: probe
     intervalSec: 5
@@ -946,6 +1133,17 @@ Item {
     id: armTimer
     interval: 5000
     onTriggered: root.confirmArm = null
+  }
+
+  // The Walkie seat's live-video pulse: runs only while the
+  // seat is shown AND a video session is live.
+  Timer {
+    id: walkieLiveTimer
+    interval: 2000
+    repeat: true
+    running: root.activeTab === "walkie" && !!root.wkVideo
+      && !!root.wkVideo.session
+    onTriggered: root.refreshWalkie()
   }
 
   Process {
@@ -1028,6 +1226,15 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: function (text) { root.applyLogs(text) }
+    }
+  }
+
+  Process {
+    id: walkieProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: function (text) { root.applyWalkie(text) }
     }
   }
 
@@ -1179,7 +1386,7 @@ Item {
 
           Text {
             Layout.fillWidth: true
-            text: "Destructive actions aboard: destroy session and close block. The Settings seat changes the server's connection config (built-in Tailscale on/off, sign-in link). Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel."
+            text: "Destructive actions aboard: destroy session and close block. The Settings seat changes the server's connection config (built-in Tailscale on/off, sign-in link). The Walkie seat's video escalation sends a FaceTime invitation to the person you name. Each asks first — a first tap arms it, a second tap fires it. Stopping the Rex server is not in this panel."
             color: root.maroon
             font.pixelSize: Style.font.caption
             wrapMode: Text.Wrap
@@ -1257,6 +1464,11 @@ Item {
               text: "Logs"
               font.bold: root.activeTab === "logs"
               onClicked: root.selectTab("logs")
+            }
+            Button {
+              text: "Walkie"
+              font.bold: root.activeTab === "walkie"
+              onClicked: root.selectTab("walkie")
             }
             Button {
               text: "Settings"
@@ -2422,6 +2634,299 @@ Item {
                     color: Color.foreground
                     font.pixelSize: Style.font.bodySmall
                     wrapMode: Text.WrapAnywhere
+                  }
+                }
+              }
+            }
+          }
+
+          // WALKIE seat (SOM-DOC-11179): the walkie native in
+          // the panel. Voice: this seat's PQ channels — who is
+          // enrolled, who answers, and the call act itself, with
+          // dictate captions on the received bursts when asked.
+          // Video: the bridge escalation (SOM-DOC-11177) — its
+          // gateway and FaceTime gate stand on the seat's face,
+          // the escalation is a two-tap external send, and the
+          // session's phase is read from the bridge's own event
+          // stream. Receipts: the walkie's tail of the one
+          // plugin log — the same log the Logs seat reads whole.
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(10)
+            visible: root.activeTab === "walkie"
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(8)
+
+              Text {
+                Layout.fillWidth: true
+                text: "PQ voice between your own seats, and video as an escalation to a FaceTime call through the seat's bridge gateway. The video itself never crosses this panel — the bridge carries a link; the PQ channel carries voice."
+                color: Qt.darker(Color.foreground, 1.5)
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+              Button {
+                text: walkieProcess.running ? "Reading…" : "Refresh"
+                enabled: !walkieProcess.running
+                onClicked: root.refreshWalkie()
+              }
+            }
+
+            Text {
+              Layout.fillWidth: true
+              visible: root.walkie === null
+              text: "No walkie read yet — it is read when this seat opens."
+              color: Color.foreground
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+            Text {
+              Layout.fillWidth: true
+              visible: root.walkie !== null && !root.walkie.available
+              text: "The walkie verb (bin/rex-walkie) is not beside this panel, so this seat has nothing to drive."
+              color: Color.foreground
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+            Text {
+              Layout.fillWidth: true
+              visible: root.walkie !== null && root.walkie.available
+                && !root.wkSeat
+              text: "No walkie seat on this machine yet. Create one from a terminal — bin/rex-walkie init — exchange cards with your other seats, and this seat fills in. " + String((root.walkie && root.walkie.error) || "")
+              color: Color.foreground
+              font.pixelSize: Style.font.bodySmall
+              wrapMode: Text.Wrap
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Voice — PQ channels"
+              visible: !!root.wkSeat
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(6)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "seat " + String((root.wkSeat || {}).seat || "?")
+                    + " · " + String((root.wkSeat || {}).endpoint || "")
+                    + ((root.walkie && root.walkie.serving) ? " · serving (accepting calls)" : " · not serving")
+                    + " · stream: " + String(((root.walkie || {}).stream || {}).blocks || 0) + " blocks ("
+                    + String((((root.walkie || {}).stream || {}).by_type || {})["call.open"] || 0) + " call opens · "
+                    + String((((root.walkie || {}).stream || {}).by_type || {})["walkie.frame"] || 0) + " frames · "
+                    + String((((root.walkie || {}).stream || {}).by_type || {})["call.close"] || 0) + " closes)"
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.walkie && !!root.walkie.presence_error
+                  text: "presence not read: " + String((root.walkie || {}).presence_error || "")
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.walkie && (root.walkie.peers || []).length === 0
+                  text: "No enrolled peers — enrollment is card exchange, out of band, pin verified before trust (bin/rex-walkie enroll)."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+
+                Repeater {
+                  model: root.walkie ? (root.walkie.peers || []) : []
+                  delegate: RowLayout {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    spacing: Style.space(8)
+
+                    Text {
+                      Layout.fillWidth: true
+                      text: String(modelData.seat_id || "?")
+                        + " · " + String(modelData.endpoint || "")
+                        + " · pin " + String(modelData.pin || "?")
+                        + " · " + (modelData.reachable === null || modelData.reachable === undefined
+                          ? "presence not read"
+                          : modelData.reachable
+                            ? (modelData.pin_match ? "reachable · pin matches" : "reachable · PIN MISMATCH")
+                            : "unreachable")
+                      color: Color.foreground
+                      font.pixelSize: Style.font.bodySmall
+                      wrapMode: Text.Wrap
+                    }
+                    Button {
+                      text: "Call"
+                      onClicked: root.walkieCallPeer(String(modelData.seat_id || ""))
+                    }
+                  }
+                }
+
+                CheckBox {
+                  id: walkieCaptionCheck
+                  text: "Caption received bursts (Conversation dictate)"
+                  checked: root.walkieCaption
+                  onToggled: root.walkieCaption = checked
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.walkieCall
+                  text: root.walkieCall
+                    ? "last call " + String(root.walkieCall.call || "")
+                      + " · bind " + String(root.walkieCall.bind || "?")
+                      + " · sent " + String(root.walkieCall.sent_frames || 0) + " frames"
+                      + " · received " + String(root.walkieCall.received_frames || 0)
+                      + " · verify " + String(root.walkieCall.verify || "?")
+                    : ""
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Repeater {
+                  model: root.walkieCall ? (root.walkieCall.captions || []) : []
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: modelData.transcript
+                      ? "caption · " + String(modelData.burst_file || "") + " — " + String(modelData.transcript)
+                      : "caption unavailable — " + String(modelData.error || "the dictate lane did not answer")
+                    color: Qt.darker(Color.foreground, 1.3)
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.Wrap
+                  }
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Video — the FaceTime bridge"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(6)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: root.walkieGateLine()
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.wkBridge && root.wkBridge.configured
+                  text: "gateway bin " + String((root.wkBridge || {}).bin_dir || "?")
+                    + " · chat " + String((root.wkBridge || {}).chat_sha256 || "?")
+                    + " · hosting window " + ((root.wkBridge || {}).window ? "opens on this seat" : "off")
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: root.walkieVideoLine()
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+                  visible: !root.wkVideo || !root.wkVideo.session
+
+                  TextField {
+                    id: videoTargetField
+                    Layout.fillWidth: true
+                    placeholderText: "phone or email for the invitation"
+                  }
+                  Button {
+                    text: "iMessage"
+                    font.bold: root.walkieService === "iMessage"
+                    onClicked: root.walkieService = root.walkieService === "iMessage" ? "" : "iMessage"
+                  }
+                  Button {
+                    text: "SMS"
+                    font.bold: root.walkieService === "SMS"
+                    onClicked: root.walkieService = root.walkieService === "SMS" ? "" : "SMS"
+                  }
+                  Button {
+                    text: "RCS"
+                    font.bold: root.walkieService === "RCS"
+                    onClicked: root.walkieService = root.walkieService === "RCS" ? "" : "RCS"
+                  }
+                }
+                Button {
+                  Layout.fillWidth: true
+                  visible: !root.wkVideo || !root.wkVideo.session
+                  text: root.armed("walkie-invite", videoTargetField.text.trim(), "")
+                    ? "Tap again — send the FaceTime invitation to " + videoTargetField.text.trim()
+                    : "Escalate to video (FaceTime invitation)"
+                  onClicked: root.armOrFire("walkie-invite", videoTargetField.text.trim(), "")
+                }
+                Button {
+                  Layout.fillWidth: true
+                  visible: !!root.wkVideo && !!root.wkVideo.session
+                  text: "End video"
+                  onClicked: root.walkieLeave()
+                }
+                Text {
+                  Layout.fillWidth: true
+                  text: "A bridged call's audio lives on the gateway and in the guest's FaceTime — there is no local recording on this seat to caption. Captions ride the voice lane above, where the bursts are."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Walkie receipts"
+              visible: root.walkie !== null
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Text {
+                  Layout.fillWidth: true
+                  text: "the walkie's own entries in the plugin's one receipts log — the Logs seat reads the same log whole. Metadata only: hashes, counts, seat ids."
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.walkie && !!root.walkie.receipts_error
+                  text: "receipts not read: " + String((root.walkie || {}).receipts_error || "")
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.Wrap
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: !!root.walkie && (root.walkie.receipts || []).length === 0
+                  text: "Nothing yet — receipts land as seats enroll, calls bind, and the bridge acts."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Repeater {
+                  model: root.walkie ? (root.walkie.receipts || []) : []
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: root.walkieReceiptLine(modelData)
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.Wrap
                   }
                 }
               }

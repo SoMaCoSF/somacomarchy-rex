@@ -5,6 +5,7 @@
 # (v0.3.0 Settings-seat config verbs: SOM-DOC-11122)
 # (v0.4.0 resume verb: SOM-DOC-11140)
 # (v0.4.1 receipts logging + log verbs: SOM-DOC-11142)
+# (Walkie seat verbs: SOM-DOC-11179)
 #
 # Every panel action runs through this script, over the probe's
 # transport: bin/rex-bridge (the server's own socket protocol)
@@ -79,6 +80,25 @@
 #   rex-act receipts [n]
 #       -> {ok, source, entries, count}   (v0.4.1: the tail of
 #          the plugin's own receipts log — see below)
+#   rex-act walkie-read
+#       -> {ok, walkie}   (SOM-DOC-11179: the Walkie seat's read
+#          model, composed by driving bin/rex-walkie — status,
+#          presence, bridge status, receipts — and shaped here:
+#          pins truncated, targets hashed, no URL anywhere. The
+#          video session record is this script's own, below.)
+#   rex-act walkie-call <seat> [--caption]
+#       -> {ok, call}     (bin/rex-walkie call; --caption rides
+#          the Conversation dictate lane exactly as the verb's
+#          own flag does — transcripts return to the caller and
+#          never enter any receipt)
+#   rex-act walkie-video-start --to T [--service S] | --chat-id ID
+#       -> {ok, video}    (spawns bin/rex-walkie bridge invite
+#          detached, its stdin on a control FIFO under the
+#          plugin state dir, its NDJSON events appended to the
+#          session's events log; the read model reports phase)
+#   rex-act walkie-video-leave
+#       -> {ok, video}    (writes "leave" to the FIFO — the
+#          invite's own end act; idempotent when nothing is live)
 #
 # RECEIPTS (v0.4.1, SOM-DOC-11142): every invocation of this
 # script appends one entry to the plugin's receipts log
@@ -131,6 +151,7 @@
 #   rex-act close-block <session_id> <block_id>
 #       -> {ok, block_id, revision}   (block.close)
 
+import hashlib
 import json
 import os
 import subprocess
@@ -147,6 +168,12 @@ _spec = importlib.util.spec_from_loader(
 _probe = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_probe)
 
+# The walkie helpers (state dir, receipts, JSON stores) are shared
+# with bin/rex-walkie by import from the same directory — the
+# stream grammar's own module (SOM-DOC-11167).
+sys.path.insert(0, _here)
+import stream_common as _sc  # noqa: E402
+
 rex_call = _probe.rex_call
 block_method = _probe.block_method
 
@@ -158,7 +185,7 @@ READ_VERBS = frozenset({
     "server", "sessions", "board", "screen", "procs", "status",
     "resume", "creators", "describe-block", "list-dir",
     "tunnel-info", "block-state", "server-config", "server-log",
-    "receipts"})
+    "receipts", "walkie-read"})
 
 
 def receipt_detail(verb, args):
@@ -245,6 +272,304 @@ def out(obj, code=0):
 
 def fail(error):
     return out({"ok": False, "error": str(error)})
+
+
+# ------------------------------------------------------------------
+# Walkie seat (SOM-DOC-11179). The panel's window onto the walkie
+# seat (bin/rex-walkie, SOM-DOC-11170) and its video class — the
+# Blip bridge lane (SOM-DOC-11177). These verbs DRIVE rex-walkie;
+# nothing of the walkie is re-implemented here. The one piece of
+# state this script owns is the panel's video-session record: the
+# bridge invite is a long host run, so the panel starts it
+# detached (stdin on a control FIFO, events appended to a log)
+# and ends it by writing "leave" — the invite's own end act.
+# ------------------------------------------------------------------
+
+def _walkie_bin():
+    cand = os.environ.get("REX_WALKIE_BIN")
+    if cand:
+        return cand
+    return os.path.join(_here, "rex-walkie")
+
+
+def _run_walkie(argv, timeout=30):
+    """Run bin/rex-walkie once. Returns (exit|None, obj|None,
+    stderr). The verb prints one JSON object; the last line is
+    the reply (its own progress chatter, when any, rides stderr
+    or earlier lines)."""
+    try:
+        proc = subprocess.run([_walkie_bin()] + argv,
+                              capture_output=True, text=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, None, "timed out"
+    except Exception as exc:
+        return None, None, str(exc)
+    obj = None
+    text = (proc.stdout or "").strip()
+    if text:
+        try:
+            obj = json.loads(text.splitlines()[-1])
+        except Exception:
+            obj = None
+    return proc.returncode, obj, (proc.stderr or "").strip()
+
+
+def _video_dir():
+    path = os.path.join(_sc.plugin_state_dir(), "walkie-video")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _video_record():
+    """The panel's video-session record, with liveness resolved
+    against the pid. A dead record is kept: it is the last
+    attempt, and its outcome stays on the seat's face until the
+    next start replaces it."""
+    path = os.path.join(_video_dir(), "session.json")
+    try:
+        with open(path) as fh:
+            rec = json.load(fh)
+    except Exception:
+        return None
+    if not isinstance(rec, dict) or not rec.get("pid"):
+        return None
+    try:
+        os.kill(int(rec["pid"]), 0)
+        rec["live"] = True
+    except Exception:
+        rec["live"] = False
+    return rec
+
+
+def _video_events(rec):
+    """Reduce the session's slice of the events log to
+    {phase, ended, error}: NDJSON host events from the invite,
+    then its final reply object (which carries any refusal)."""
+    phase = None
+    ended = False
+    error = None
+    path = os.path.join(_video_dir(), "events.jsonl")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(int(rec.get("events_offset") or 0))
+            raw = fh.read().decode("utf-8", "replace")
+    except Exception:
+        raw = ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if isinstance(obj.get("event"), str):
+            phase = obj["event"]
+            if phase == "ended":
+                ended = True
+        elif "ok" in obj or "bridge" in obj:
+            # A reply object, not an event: the invite's final
+            # answer (success carries verb bridge.invite; the
+            # refusals are plain {ok: false, error} or the
+            # uniform {"bridge": "refused"} — all terminal).
+            ended = True
+            if obj.get("ok") is not True and obj.get("error"):
+                error = str(obj["error"])
+    return {"phase": phase, "ended": ended, "error": error}
+
+
+def _shape_walkie_receipt(entry):
+    """One walkie receipt for the surface: structural fields as
+    logged (the walkie log is metadata-only by construction —
+    hashes, counts, seat ids), pins truncated, error strings
+    masked like every other free string in this panel."""
+    out_e = {}
+    for key, value in entry.items():
+        if isinstance(value, str) and "pin" in key and len(value) > 16:
+            value = value[:16] + "…"
+        elif key == "error" and isinstance(value, str):
+            value = _probe.mask_text(value)
+        out_e[key] = value
+    return out_e
+
+
+def walkie_read():
+    """The Walkie seat's read model. Every leg degrades on its
+    own: a leg that could not be read says so in its place, and
+    the seat renders the rest."""
+    walkie = {"available": os.path.exists(_walkie_bin())}
+    if not walkie["available"]:
+        walkie["error"] = "bin/rex-walkie not found beside bin/rex-act"
+        return walkie
+    code, status, err = _run_walkie(["status"], timeout=20)
+    if not status or status.get("ok") is not True:
+        walkie["error"] = ((status or {}).get("error") or err
+                           or "walkie status unreadable")
+        walkie["seat"] = None
+        walkie["stream"] = None
+    else:
+        walkie["seat"] = status.get("seat")
+        walkie["stream"] = status.get("stream")
+    seat = walkie.get("seat")
+    # Is this seat's own serve daemon up? (pidfile + liveness —
+    # a read, never an act.)
+    walkie["serving"] = False
+    if seat:
+        try:
+            with open(os.path.join(_sc.plugin_state_dir(),
+                                   "walkie-seat", "serve.pid")) as fh:
+                os.kill(int(fh.read().strip()), 0)
+            walkie["serving"] = True
+        except Exception:
+            walkie["serving"] = False
+    # Presence: the one active leg (a ping per enrolled peer).
+    # It runs because the seat was shown — the panel's standing
+    # read discipline — and its failure never fails the read.
+    walkie["peers"] = []
+    if seat and seat.get("peers"):
+        pcode, presence, perr = _run_walkie(["presence"], timeout=25)
+        if presence and presence.get("ok"):
+            by_id = {s.get("seat_id"): s
+                     for s in presence.get("seats") or []}
+            for peer in seat["peers"]:
+                merged = dict(peer)
+                pong = by_id.get(peer.get("seat_id")) or {}
+                merged["reachable"] = pong.get("reachable")
+                merged["pin_match"] = pong.get("pin_match")
+                merged["pin"] = str(peer.get("pin") or "")[:16] + "…"
+                walkie["peers"].append(merged)
+        else:
+            walkie["presence_error"] = (
+                (presence or {}).get("error") or perr
+                or "presence unreadable")
+            for peer in seat["peers"]:
+                merged = dict(peer)
+                merged["pin"] = str(peer.get("pin") or "")[:16] + "…"
+                walkie["peers"].append(merged)
+    # The video class: gateway standing + the panel's session.
+    bcode, bridge, berr = _run_walkie(["bridge", "status"], timeout=15)
+    if bridge and bridge.get("ok"):
+        walkie["bridge"] = {
+            "configured": bool(bridge.get("configured")),
+            "gate": bridge.get("gate") or "unconfigured",
+            "window": bridge.get("window"),
+            "chat_sha256": bridge.get("chat_sha256"),
+            "bin_dir": bridge.get("bin_dir")}
+    else:
+        walkie["bridge"] = {"configured": False,
+                            "gate": "unconfigured",
+                            "error": (bridge or {}).get("error")
+                            or berr or "bridge status unreadable"}
+    rec = _video_record()
+    video = {"session": None, "last": None}
+    if rec:
+        shaped = {"started": rec.get("started"),
+                  "target_sha256": rec.get("target_sha256"),
+                  "live": bool(rec.get("live"))}
+        shaped.update(_video_events(rec))
+        if rec.get("live"):
+            video["session"] = shaped
+        else:
+            video["last"] = shaped
+    walkie["video"] = video
+    # Receipts: the walkie's own tail of the one plugin log.
+    rcode, receipts, rerr = _run_walkie(["receipts", "14"], timeout=15)
+    if receipts and receipts.get("ok"):
+        walkie["receipts"] = [_shape_walkie_receipt(e)
+                              for e in receipts.get("entries") or []]
+    else:
+        walkie["receipts"] = []
+        walkie["receipts_error"] = (
+            (receipts or {}).get("error") or rerr
+            or "receipts unreadable")
+    return walkie
+
+
+def walkie_video_start(args):
+    """Spawn bin/rex-walkie bridge invite detached. args are the
+    invite's target args exactly as the verb takes them
+    (--to T [--service S] | --chat-id ID) — validated by the
+    verb's own Blip discipline, never here; the target itself is
+    hashed into the record and never logged."""
+    rec = _video_record()
+    if rec and rec.get("live"):
+        return fail("a video session is already live — end it first")
+    vdir = _video_dir()
+    ctl = os.path.join(vdir, "ctl.fifo")
+    if not os.path.exists(ctl):
+        os.mkfifo(ctl)
+    events_path = os.path.join(vdir, "events.jsonl")
+    offset = (os.path.getsize(events_path)
+              if os.path.exists(events_path) else 0)
+    target = ""
+    for flag in ("--to", "--chat-id"):
+        if flag in args:
+            i = args.index(flag)
+            if i + 1 < len(args):
+                target = args[i + 1]
+    # O_RDWR: the open never blocks, and the child's stdin keeps
+    # a writer present (itself) so EOF arrives only when the
+    # leave act closes the last writer — the line lands first.
+    fd = os.open(ctl, os.O_RDWR)
+    ev = open(events_path, "a")
+    errf = open(os.path.join(vdir, "stderr.log"), "w")
+    try:
+        proc = subprocess.Popen(
+            [_walkie_bin(), "bridge", "invite"] + list(args),
+            stdin=fd, stdout=ev, stderr=errf,
+            start_new_session=True, close_fds=True)
+    finally:
+        os.close(fd)
+        ev.close()
+        errf.close()
+    target_sha = (hashlib.sha256(target.encode()).hexdigest()[:12]
+                  if target else None)
+    _sc.save_json(os.path.join(vdir, "session.json"), {
+        "pid": proc.pid, "started": _sc.now_iso(),
+        "target_sha256": target_sha, "events_offset": offset})
+    return out({"ok": True, "video": {"started": True,
+                                      "pid": proc.pid,
+                                      "target_sha256": target_sha}})
+
+
+def walkie_video_leave():
+    rec = _video_record()
+    if not rec:
+        return out({"ok": True, "video": {"live": False}})
+    if not rec.get("live"):
+        return out({"ok": True,
+                    "video": {"live": False,
+                              "note": "the session had already ended"}})
+    ctl = os.path.join(_video_dir(), "ctl.fifo")
+    wrote = False
+    try:
+        wfd = os.open(ctl, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(wfd, b"leave\n")
+            wrote = True
+        finally:
+            os.close(wfd)
+    except Exception:
+        wrote = False
+    if not wrote:
+        # The invite treats SIGTERM as its own end act too
+        # (stop["why"] = "signal") — the fallback is the verb's
+        # documented discipline, not a kill -9.
+        try:
+            os.kill(int(rec["pid"]), 15)
+            wrote = True
+        except Exception as exc:
+            return fail("could not reach the video session: %s" % exc)
+    for _ in range(50):
+        try:
+            os.kill(int(rec["pid"]), 0)
+        except Exception:
+            break
+        time.sleep(0.2)
+    return out({"ok": True, "video": {"ended": True}})
 
 
 def spawn_tail(rest):
@@ -446,6 +771,23 @@ def main(argv):
             entries, path = _probe.read_receipts(limit)
             return out({"ok": True, "source": path,
                         "entries": entries, "count": len(entries)})
+        if verb == "walkie-read":
+            return out({"ok": True, "walkie": walkie_read()})
+        if verb == "walkie-call" and len(args) >= 1:
+            wargv = ["call", args[0]]
+            if "--caption" in args[1:]:
+                wargv.append("--caption")
+            code, obj, err = _run_walkie(wargv, timeout=180)
+            if obj is None:
+                return fail("the walkie call produced no answer"
+                            + (": " + err if err else ""))
+            if not obj.get("ok"):
+                return fail(obj.get("error") or "call refused")
+            return out({"ok": True, "call": obj})
+        if verb == "walkie-video-start" and args:
+            return walkie_video_start(args)
+        if verb == "walkie-video-leave":
+            return walkie_video_leave()
         if verb == "ts-enable" and len(args) >= 1:
             payload = {"allow_tailnet_members":
                        str(args[0]).lower() == "true"}
