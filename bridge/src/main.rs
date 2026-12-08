@@ -1,6 +1,8 @@
 // Ghost Catalog: SOM-DOC-11119 | somacomarchy.rex | SoMaCoSF
 // (v0.3.0 Settings seat — server.tailscale.* verbs + the config
 // read: SOM-DOC-11122)
+// (v0.4.0 resume surface — the `resume` subcommand and the
+// redaction shaping it shares with bin/rex-probe: SOM-DOC-11140)
 // rex-bridge: the somacomarchy.rex panel's socket transport to the
 // Rex server.
 //
@@ -56,6 +58,18 @@
 //       (enable/login/disable) ride `call` like every other
 //       method — they are local-only methods, and this socket is
 //       the local path the server accepts them on.
+//   rex-bridge resume <session_id> <block_id>
+//       The program-resume read (v0.4.0): block.method
+//       program_resume_records (OSC 7577) for one terminal block
+//       over one connection, printed REDACTED as
+//       {"ok":true,"via":"socket","resume":{...}}. Resume
+//       commands and environment values can hold secrets (the
+//       server's own schema says so: "don't log it"), so the
+//       shaping below masks token-like arguments and secret-flag
+//       values, drops reported_command (only whether it differs
+//       is reported), and reduces env to variable NAMES. The
+//       raw records never leave this subcommand; bin/rex-probe
+//       applies the identical shaping to its own reads.
 //
 // The server exits when empty (exit_empty), so the socket may be
 // absent on a quiet machine. Like the CLI (its --autostart
@@ -241,6 +255,239 @@ pub fn read_config(bridge: &mut Bridge) -> Result<Json, CallError> {
     Ok(Json::obj(vec![("status", status), ("whoami", whoami)]))
 }
 
+/// The mask that replaces a secret-bearing value in every shaped
+/// resume record. Shape is shown, never the value (the binding
+/// redaction rule, SOM-DOC-11140). bin/rex-probe's
+/// shape_resume_records implements the identical rule.
+pub const MASK: &str = "•••";
+
+/// A flag whose VALUE is a secret: --token, --api-key, --password,
+/// --auth-token, --client-secret, ... The name is compared without
+/// its leading dashes and lowercased.
+fn is_secret_flag(flag: &str) -> bool {
+    let name = flag.trim_start_matches('-').to_ascii_lowercase();
+    if name.is_empty() || !flag.starts_with('-') {
+        return false;
+    }
+    name == "key"
+        || name.contains("token")
+        || name.contains("secret")
+        || name.contains("passw")
+        || name.contains("auth")
+        || name.contains("credential")
+        || name.contains("api-key")
+        || name.contains("api_key")
+        || name.ends_with("-key")
+        || name.ends_with("_key")
+}
+
+/// An argument that is itself an opaque credential: a long
+/// single-token run of the credential alphabet with both letters
+/// and digits, or a well-known provider prefix at any length.
+fn looks_like_token(arg: &str) -> bool {
+    for prefix in ["sk-", "ghp_", "gho_", "github_pat_", "AKIA", "xoxb-", "xoxp-"] {
+        if arg.starts_with(prefix) && arg.len() >= 8 {
+            return true;
+        }
+    }
+    if arg.len() < 20 {
+        return false;
+    }
+    if !arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return false;
+    }
+    arg.chars().any(|c| c.is_ascii_digit()) && arg.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// Redact one resume command's argument list. The program itself
+/// (element 0) is never masked — the schema says to show it to
+/// name the record. Returns the redacted list and whether
+/// anything was masked.
+fn redact_command(command: &[String]) -> (Vec<String>, bool) {
+    let mut out: Vec<String> = Vec::with_capacity(command.len());
+    let mut masked_any = false;
+    let mut prev_secret_flag = false;
+    for (i, arg) in command.iter().enumerate() {
+        if i == 0 {
+            out.push(arg.clone());
+            prev_secret_flag = is_secret_flag(arg) && !arg.contains('=');
+            continue;
+        }
+        let mut masked = false;
+        if prev_secret_flag {
+            masked = true;
+        } else if let Some(eq) = arg.find('=') {
+            // A KEY=value argument: mask the value when the KEY
+            // names a secret (--api-key=..., AWS_SECRET=...).
+            let (key, _) = arg.split_at(eq);
+            if is_secret_flag(key) {
+                out.push(format!("{}={}", key, MASK));
+                masked_any = true;
+                prev_secret_flag = false;
+                continue;
+            }
+        }
+        if !masked && looks_like_token(arg) {
+            masked = true;
+        }
+        if masked {
+            out.push(MASK.to_string());
+            masked_any = true;
+        } else {
+            out.push(arg.clone());
+        }
+        prev_secret_flag = is_secret_flag(arg) && !arg.contains('=');
+    }
+    (out, masked_any)
+}
+
+fn str_field(value: &Json, key: &str) -> Json {
+    match value.get(key) {
+        Some(Json::Str(s)) => Json::Str(s.clone()),
+        _ => Json::Null,
+    }
+}
+
+fn bool_field(value: &Json, key: &str) -> bool {
+    matches!(value.get(key), Some(Json::Bool(true)))
+}
+
+fn str_list(value: Option<&Json>) -> Vec<String> {
+    match value {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Shape one program_resume_records reply into the panel's
+/// redacted read model:
+///
+///   {"records": [{"program", "cwd", "chosen", "trusted", "rule",
+///                  "untrusted_reason", "source", "reported_at",
+///                  "owner": {"pid", "name"},
+///                  "command": [redacted...], "command_masked": bool,
+///                  "reported_differs": bool,
+///                  "env_names": [...], "env_count": int}],
+///    "count": int, "chosen_index": int|null}
+///
+/// reported_command is NEVER carried — only whether it differs
+/// from command (the server's schema: "It can hold a secret, so
+/// don't log it"). env values are dropped; only the variable
+/// names a restart would set are listed.
+pub fn shape_resume_records(reply: &Json) -> Json {
+    let empty: Vec<Json> = Vec::new();
+    let records_in = match reply.get("records") {
+        Some(Json::Arr(items)) => items,
+        _ => &empty,
+    };
+    let mut records: Vec<Json> = Vec::with_capacity(records_in.len());
+    let mut chosen_index: Option<f64> = None;
+    for (i, rec) in records_in.iter().enumerate() {
+        let command = str_list(rec.get("command"));
+        let (redacted, masked_any) = redact_command(&command);
+        let reported = str_list(rec.get("reported_command"));
+        let reported_differs = rec.get("reported_command").is_some()
+            && reported != command;
+        let env_names: Vec<String> = str_list(rec.get("env"))
+            .iter()
+            .map(|entry| {
+                entry
+                    .split_once('=')
+                    .map(|(name, _)| name.to_string())
+                    .unwrap_or_else(|| entry.clone())
+            })
+            .collect();
+        let env_count = env_names.len();
+        let owner = rec.get("owner").cloned().unwrap_or(Json::Null);
+        let owner_shaped = Json::obj(vec![
+            (
+                "pid",
+                match owner.get("pid") {
+                    Some(Json::Num(n)) => Json::Num(*n),
+                    _ => Json::Null,
+                },
+            ),
+            ("name", str_field(&owner, "name")),
+        ]);
+        if bool_field(rec, "chosen") && chosen_index.is_none() {
+            chosen_index = Some(i as f64);
+        }
+        records.push(Json::obj(vec![
+            ("program", str_field(rec, "program")),
+            ("cwd", str_field(rec, "cwd")),
+            ("chosen", Json::Bool(bool_field(rec, "chosen"))),
+            ("trusted", Json::Bool(bool_field(rec, "trusted"))),
+            ("rule", str_field(rec, "rule")),
+            ("untrusted_reason", str_field(rec, "untrusted_reason")),
+            ("source", str_field(rec, "source")),
+            ("reported_at", str_field(rec, "reported_at")),
+            ("owner", owner_shaped),
+            (
+                "command",
+                Json::Arr(
+                    redacted
+                        .into_iter()
+                        .map(Json::Str)
+                        .collect::<Vec<Json>>(),
+                ),
+            ),
+            ("command_masked", Json::Bool(masked_any)),
+            ("reported_differs", Json::Bool(reported_differs)),
+            (
+                "env_names",
+                Json::Arr(
+                    env_names
+                        .into_iter()
+                        .map(Json::Str)
+                        .collect::<Vec<Json>>(),
+                ),
+            ),
+            ("env_count", Json::Num(env_count as f64)),
+        ]));
+    }
+    let count = records.len();
+    Json::obj(vec![
+        ("records", Json::Arr(records)),
+        ("count", Json::Num(count as f64)),
+        (
+            "chosen_index",
+            match chosen_index {
+                Some(n) => Json::Num(n),
+                None => Json::Null,
+            },
+        ),
+    ])
+}
+
+/// The resume read: program_resume_records for one terminal
+/// block over the open connection (the bridge attaches first —
+/// the payload carries the session_id), shaped redacted.
+pub fn read_resume(
+    bridge: &mut Bridge,
+    session_id: &str,
+    block_id: &str,
+) -> Result<Json, CallError> {
+    let reply = bridge.call(
+        "block.method",
+        Json::obj(vec![
+            ("session_id", Json::Str(session_id.to_string())),
+            ("block_id", Json::Str(block_id.to_string())),
+            (
+                "method",
+                Json::Str("program_resume_records".to_string()),
+            ),
+            ("args", Json::obj(vec![])),
+        ]),
+    )?;
+    Ok(shape_resume_records(&reply))
+}
+
 pub fn socket_path() -> String {
     if let Ok(path) = std::env::var("REX_SOCKET") {
         if !path.is_empty() {
@@ -338,10 +585,48 @@ fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     let args = &argv[1..];
     if args.is_empty() {
-        eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config");
+        eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config | rex-bridge resume <session_id> <block_id>");
         return 2;
     }
     match args[0].as_str() {
+        "resume" => {
+            if args.len() < 3 {
+                eprintln!("usage: rex-bridge resume <session_id> <block_id>");
+                return 2;
+            }
+            match connect_with_autostart() {
+                Ok(mut bridge) => match read_resume(&mut bridge, &args[1], &args[2]) {
+                    Ok(resume) => {
+                        print_json(&Json::obj(vec![
+                            ("ok", Json::Bool(true)),
+                            ("via", Json::Str("socket".into())),
+                            ("resume", resume),
+                        ]));
+                        0
+                    }
+                    Err(CallError::Api { code, message, status }) => {
+                        let mut pairs = vec![
+                            ("ok", Json::Bool(false)),
+                            ("error", Json::Str(format!("{}: {}", code, message))),
+                            ("code", Json::Str(code)),
+                        ];
+                        if let Some(status) = status {
+                            pairs.push(("status", Json::Num(status)));
+                        }
+                        print_json(&Json::obj(pairs));
+                        0
+                    }
+                    Err(err @ CallError::Transport(_)) => {
+                        print_json(&transport_object(&err));
+                        3
+                    }
+                },
+                Err(err) => {
+                    print_json(&transport_object(&err));
+                    3
+                }
+            }
+        }
         "config" => match connect_with_autostart() {
             Ok(mut bridge) => match read_config(&mut bridge) {
                 Ok(config) => {
@@ -461,7 +746,7 @@ fn run() -> i32 {
             }
         }
         _ => {
-            eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config");
+            eprintln!("usage: rex-bridge call <method> [payload-json] | rex-bridge ping | rex-bridge config | rex-bridge resume <session_id> <block_id>");
             2
         }
     }
@@ -643,6 +928,30 @@ mod tests {
                                 id
                             )
                         }
+                        "block.method" => {
+                            // The resume fixture carries secrets on
+                            // purpose: an api-key value in the
+                            // command, a differing reported_command,
+                            // and env values — the shaping under
+                            // test must mask or drop every one.
+                            let inner = msg
+                                .get("payload")
+                                .and_then(|p| p.get("method"))
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if inner == "program_resume_records" {
+                                format!(
+                                    r#"{{"type":"response","id":"{}","seq":0,"payload":{{"records":[{{"owner":{{"pid":99,"name":"claude"}},"program":"claude","cwd":"/home/vector/proj","reported_at":"2026-12-07T00:00:00Z","chosen":true,"trusted":true,"rule":"claude","command":["claude","--api-key","sk-FAKESECRET1234567890abcd","--resume","sess-1"],"reported_command":["claude","--api-key","sk-FAKESECRET1234567890abcd","--resume","sess-1","--extra"],"env":["AWS_SECRET_ACCESS_KEY=FAKESECRETVALUE","CLAUDE_HOME=/home/vector/.claude"]}},{{"owner":{{"pid":100,"name":"bash"}},"program":"mytool","reported_at":"2026-12-07T00:01:00Z","untrusted_reason":"no_rule","command":["mytool","--token=FAKESECRET0987654321abcd"]}}]}}}}"#,
+                                    id
+                                )
+                            } else {
+                                format!(
+                                    r#"{{"type":"response","id":"{}","seq":0,"error":{{"code":"method_not_found","message":"no handler for method","status":404}}}}"#,
+                                    id
+                                )
+                            }
+                        }
                         "session.view" => {
                             if attached {
                                 format!(
@@ -791,6 +1100,106 @@ mod tests {
         );
         let methods = fake.log.lock().unwrap().clone();
         assert_eq!(methods, vec!["server.status", "server.whoami"]);
+    }
+
+    #[test]
+    fn resume_read_attaches_and_redacts() {
+        let fake = start_fake();
+        std::env::set_var("REX_NO_AUTOSTART", "1");
+        let mut bridge = Bridge::connect(&fake.path).unwrap();
+        let resume = read_resume(&mut bridge, "session:fake-1", "block:fake-term").unwrap();
+        // No secret value survives the shaping, anywhere.
+        let text = resume.to_string();
+        assert!(!text.contains("FAKESECRET"), "leaked secret: {}", text);
+        assert_eq!(resume.get("count"), Some(&Json::Num(2.0)));
+        assert_eq!(
+            resume
+                .get("chosen_index")
+                .and_then(|v| match v {
+                    Json::Num(n) => Some(*n),
+                    _ => None,
+                }),
+            Some(0.0)
+        );
+        let records = match resume.get("records") {
+            Some(Json::Arr(items)) => items.clone(),
+            other => panic!("records not an array: {:?}", other),
+        };
+        let first = &records[0];
+        assert_eq!(first.get("program").and_then(|v| v.as_str()), Some("claude"));
+        assert_eq!(first.get("cwd").and_then(|v| v.as_str()), Some("/home/vector/proj"));
+        assert!(matches!(first.get("chosen"), Some(Json::Bool(true))));
+        assert!(matches!(first.get("trusted"), Some(Json::Bool(true))));
+        assert_eq!(first.get("rule").and_then(|v| v.as_str()), Some("claude"));
+        // The api-key value is masked; the rest of the command
+        // keeps its shape.
+        let command = match first.get("command") {
+            Some(Json::Arr(items)) => items.clone(),
+            other => panic!("command not an array: {:?}", other),
+        };
+        let command: Vec<String> = command
+            .iter()
+            .map(|item| item.as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(
+            command,
+            vec!["claude", "--api-key", MASK, "--resume", "sess-1"]
+        );
+        assert!(matches!(
+            first.get("command_masked"),
+            Some(Json::Bool(true))
+        ));
+        // reported_command differed and is NOT carried.
+        assert!(matches!(
+            first.get("reported_differs"),
+            Some(Json::Bool(true))
+        ));
+        assert!(first.get("reported_command").is_none());
+        // env rides as names only.
+        let env_names = match first.get("env_names") {
+            Some(Json::Arr(items)) => items.clone(),
+            other => panic!("env_names not an array: {:?}", other),
+        };
+        let env_names: Vec<&str> =
+            env_names.iter().filter_map(|i| i.as_str()).collect();
+        assert_eq!(env_names, vec!["AWS_SECRET_ACCESS_KEY", "CLAUDE_HOME"]);
+        let second = &records[1];
+        assert_eq!(
+            second.get("untrusted_reason").and_then(|v| v.as_str()),
+            Some("no_rule")
+        );
+        let command = match second.get("command") {
+            Some(Json::Arr(items)) => items.clone(),
+            other => panic!("command not an array: {:?}", other),
+        };
+        let command: Vec<String> = command
+            .iter()
+            .map(|item| item.as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(command, vec!["mytool", &format!("--token={}", MASK)]);
+        // Attach preceded the block.method call (the payload
+        // carries the session_id, so the bridge attached first).
+        let methods = fake.log.lock().unwrap().clone();
+        assert_eq!(methods, vec!["session.attach", "block.method"]);
+    }
+
+    #[test]
+    fn redact_command_shapes() {
+        // A bare long opaque token is masked; ordinary words and
+        // paths are not.
+        let (out, masked) = redact_command(&[
+            "prog".to_string(),
+            "a1b2c3d4e5f6a7b8c9d0".to_string(),
+            "hello".to_string(),
+            "/home/vector/file.txt".to_string(),
+        ]);
+        assert!(masked);
+        assert_eq!(out[1], MASK);
+        assert_eq!(out[2], "hello");
+        assert_eq!(out[3], "/home/vector/file.txt");
+        // The program element is never masked, even token-shaped.
+        let (out, _) = redact_command(&["a1b2c3d4e5f6a7b8c9d0".to_string()]);
+        assert_eq!(out[0], "a1b2c3d4e5f6a7b8c9d0");
     }
 
     #[test]

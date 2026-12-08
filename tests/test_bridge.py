@@ -182,7 +182,32 @@ if method == "server.tailscale.enable":
 
 if method == "block.method":
     inner = payload.get("method")
-    if inner == "program_status":
+    if inner == "program_resume_records":
+        # The resume fixture carries secrets on purpose — the
+        # same fixture the bridge's cargo tests grade: an
+        # api-key value in the command, a differing
+        # reported_command, env values. Shaping must mask or
+        # drop every one (SOM-DOC-11140).
+        reply = {"records": [
+            {"owner": {"pid": 99, "name": "claude"},
+             "program": "claude", "cwd": "/home/vector/proj",
+             "reported_at": "2026-12-07T00:00:00Z",
+             "chosen": True, "trusted": True, "rule": "claude",
+             "command": ["claude", "--api-key",
+                         "sk-FAKESECRET1234567890abcd",
+                         "--resume", "sess-1"],
+             "reported_command": ["claude", "--api-key",
+                                  "sk-FAKESECRET1234567890abcd",
+                                  "--resume", "sess-1", "--extra"],
+             "env": ["AWS_SECRET_ACCESS_KEY=FAKESECRETVALUE",
+                     "CLAUDE_HOME=/home/vector/.claude"]},
+            {"owner": {"pid": 100, "name": "bash"},
+             "program": "mytool",
+             "reported_at": "2026-12-07T00:01:00Z",
+             "untrusted_reason": "no_rule",
+             "command": ["mytool",
+                         "--token=FAKESECRET0987654321abcd"]}]}
+    elif inner == "program_status":
         reply = {"records": [
             {"state": "working", "app": "cargo",
              "msg": "building", "updated_at": "2026-12-07T00:00:02Z"},
@@ -328,6 +353,46 @@ class TestProbe(BridgeCase):
         self.assertTrue(data["server"]["error"])
         self.assertEqual(data["sessions"], [])
 
+    def test_resume_section_is_redacted(self):
+        # The probe's resume section (v0.4.0, SOM-DOC-11140):
+        # the fake's secret-bearing fixture, shaped. No secret
+        # value may appear anywhere in the probe's output.
+        proc = self.run_bin("rex-probe")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("FAKESECRET", proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(len(data["resume"]), 1)
+        entry = data["resume"][0]
+        self.assertEqual(entry["session_id"], "session:fake-1")
+        self.assertEqual(entry["block_id"], "block:fake-term")
+        self.assertTrue(entry["has_record"])
+        self.assertIsNone(entry["resume_error"])
+        self.assertEqual(len(entry["records"]), 2)
+        first = entry["records"][0]
+        self.assertEqual(first["program"], "claude")
+        self.assertEqual(first["cwd"], "/home/vector/proj")
+        self.assertTrue(first["chosen"])
+        self.assertTrue(first["trusted"])
+        self.assertEqual(first["rule"], "claude")
+        self.assertEqual(first["command"],
+                         ["claude", "--api-key", "•••",
+                          "--resume", "sess-1"])
+        self.assertTrue(first["command_masked"])
+        self.assertTrue(first["reported_differs"])
+        self.assertNotIn("reported_command", first)
+        self.assertEqual(first["env_names"],
+                         ["AWS_SECRET_ACCESS_KEY", "CLAUDE_HOME"])
+        self.assertEqual(first["env_count"], 2)
+        second = entry["records"][1]
+        self.assertEqual(second["command"],
+                         ["mytool", "--token=•••"])
+        self.assertEqual(second["untrusted_reason"], "no_rule")
+        self.assertFalse(second["trusted"])
+        # The chosen record is lifted for the session-level line.
+        self.assertEqual(entry["chosen"]["program"], "claude")
+        self.assertEqual(data["counts"]["resume_records"], 2)
+        self.assertEqual(data["counts"]["resumable_blocks"], 1)
+
 
 class TestAct(BridgeCase):
     def test_screen_write_procs(self):
@@ -391,6 +456,23 @@ class TestAct(BridgeCase):
         proc = self.run_bin("rex-act", "server-stop")
         self.assertNotEqual(proc.returncode, 0)
         self.assertFalse(json.loads(proc.stdout)["ok"])
+
+    def test_resume_verb_is_redacted(self):
+        proc = self.run_bin("rex-act", "resume", "session:fake-1",
+                            "block:fake-term")
+        self.assertNotIn("FAKESECRET", proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        resume = data["resume"]
+        self.assertEqual(resume["count"], 2)
+        self.assertEqual(resume["chosen_index"], 0)
+        self.assertEqual(resume["records"][0]["command"],
+                         ["claude", "--api-key", "•••",
+                          "--resume", "sess-1"])
+        self.assertEqual(resume["records"][0]["env_names"],
+                         ["AWS_SECRET_ACCESS_KEY", "CLAUDE_HOME"])
+        self.assertNotIn("reported_command",
+                         resume["records"][0])
 
 
 class TestSettings(BridgeCase):
@@ -547,14 +629,14 @@ class TestUpdateCheck(BridgeCase):
     def test_newer_upstream_is_available(self):
         up = os.path.join(self.tmp.name, "manifest.json")
         with open(up, "w") as fh:
-            json.dump({"version": "0.4.0"}, fh)
+            json.dump({"version": "0.5.0"}, fh)
         proc = self.run_bin(
             "rex-update-check",
             env_extra={"REX_PLUGIN_RAW_URL": "file://" + up})
         data = json.loads(proc.stdout)
         self.assertEqual(data["state"], "available")
         self.assertEqual(data["components"][0]["current"]["version"],
-                         "0.3.0")
+                         "0.4.0")
 
 
 class TestActSpawn(BridgeCase):
@@ -877,6 +959,30 @@ class FakeWsServer:
                     inner = args.get("method")
                     if inner == "program_status":
                         reply = {"records": []}
+                    elif inner == "program_resume_records":
+                        reply = {"records": [
+                            {"owner": {"pid": 99, "name": "claude"},
+                             "program": "claude",
+                             "cwd": "/home/vector/proj",
+                             "reported_at": "2026-12-07T00:00:00Z",
+                             "chosen": True, "trusted": True,
+                             "rule": "claude",
+                             "command": ["claude", "--api-key",
+                                         "sk-FAKESECRET1234567890abcd",
+                                         "--resume", "sess-1"],
+                             "reported_command": [
+                                 "claude", "--api-key",
+                                 "sk-FAKESECRET1234567890abcd",
+                                 "--resume", "sess-1", "--extra"],
+                             "env": [
+                                 "AWS_SECRET_ACCESS_KEY=FAKESECRETVALUE",
+                                 "CLAUDE_HOME=/home/vector/.claude"]},
+                            {"owner": {"pid": 100, "name": "bash"},
+                             "program": "mytool",
+                             "reported_at": "2026-12-07T00:01:00Z",
+                             "untrusted_reason": "no_rule",
+                             "command": ["mytool",
+                                         "--token=FAKESECRET0987654321abcd"]}]}
                     else:
                         reply = {}
                 elif method in self.REPLIES:
@@ -1030,6 +1136,48 @@ class TestBridgeSocket(BridgeCase):
         self.assertFalse(data["ok"])
         self.assertIn("refused", data["error"])
         self.assertEqual(self.server.methods(), [])
+
+    def test_probe_resume_rides_the_socket_redacted(self):
+        proc = self.run_bin("rex-probe", env_extra=self.bridge_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("FAKESECRET", proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["transport"]["mode"], "bridge")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(data["resume"]), 1)
+        entry = data["resume"][0]
+        self.assertTrue(entry["has_record"])
+        self.assertEqual(entry["chosen"]["program"], "claude")
+        self.assertEqual(entry["records"][0]["command"],
+                         ["claude", "--api-key", "•••",
+                          "--resume", "sess-1"])
+        self.assertEqual(data["counts"]["resume_records"], 2)
+        self.assertEqual(data["counts"]["resumable_blocks"], 1)
+
+    def test_bridge_resume_subcommand(self):
+        proc = subprocess.run(
+            [os.path.join(BIN, "rex-bridge"), "resume",
+             "session:fake-1", "block:fake-term"],
+            capture_output=True, text=True, timeout=30,
+            env=dict(self.env, REX_SOCKET=self.sock,
+                     REX_NO_AUTOSTART="1"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("FAKESECRET", proc.stdout)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"], data)
+        self.assertEqual(data["via"], "socket")
+        resume = data["resume"]
+        self.assertEqual(resume["count"], 2)
+        self.assertEqual(resume["chosen_index"], 0)
+        self.assertEqual(resume["records"][0]["command"],
+                         ["claude", "--api-key", "•••",
+                          "--resume", "sess-1"])
+        self.assertEqual(resume["records"][0]["env_names"],
+                         ["AWS_SECRET_ACCESS_KEY", "CLAUDE_HOME"])
+        self.assertNotIn("reported_command", resume["records"][0])
+        # Attach preceded the block.method call.
+        self.assertEqual(self.server.methods(),
+                         ["session.attach", "block.method"])
 
 
 if __name__ == "__main__":

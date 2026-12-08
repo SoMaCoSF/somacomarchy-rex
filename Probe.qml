@@ -103,6 +103,12 @@ Item {
     ? status.config : null
   readonly property var board: status && status.board
     ? status.board : []
+  // The resume section (v0.4.0): one entry per terminal block
+  // with its OSC 7577 program-resume records, already shaped
+  // and redacted by the probe — the surfaces render this and
+  // never see a raw record.
+  readonly property var resume: status && status.resume
+    ? status.resume : []
   readonly property var counts: status && status.counts
     ? status.counts : null
 

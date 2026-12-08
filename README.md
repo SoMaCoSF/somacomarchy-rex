@@ -14,6 +14,8 @@ five seats:
   to it; plus the fleet update group.
 - **Sessions** — every session, window, and block with its labels
   (detached blocks included); create a session, open a new window.
+  Each session also carries its resume summary: what a server
+  restart would find in its terminal blocks (v0.4.0).
 - **Blocks** — spawn anything the server can make: every creator
   and flavor is enumerated live from the server
   (`block_creator.list`), and each spawns as a window, a split, or
@@ -22,8 +24,10 @@ five seats:
   what that API offers — a directory browser on blocks with a
   `list_dir` method, tunnel info, state reads.
 - **Terminal** — one terminal block: its screen as text, a line to
-  type into it, what is running in it, and the status it reports
-  about itself (OSC 7501).
+  type into it, what is running in it, the status it reports
+  about itself (OSC 7501), and its program-resume records
+  (OSC 7577): the command a restart would resume, which record
+  is chosen, its trust verdict, and its working directory.
 - **Status** — the cross-session board: every terminal block's
   reported program status in one list, blocked first, because a
   program waiting for the person is the thing the panel exists to
@@ -44,7 +48,7 @@ flowchart LR
   PANEL -.->|transport fallback| CLI[rex CLI]
   CLI -->|unix socket| SERVER
   SERVER --> SESS[Sessions, windows, blocks]
-  SESS --> TERM[Terminal blocks: format / write / process / program_status]
+  SESS --> TERM[Terminal blocks: format / write / process / program_status / program_resume_records]
 ```
 
 ## Open it
@@ -64,6 +68,32 @@ for example in `~/.config/hypr/bindings.conf`:
 ```
 bind = SUPER, R, exec, omarchy-shell shell summon somacomarchy.rex
 ```
+
+## Program resume (OSC 7577) — and the redaction rule
+
+A program running in a Rex terminal can report how to resume it
+(`claude --resume <id>` is the built-in case). The server keeps
+one record per reporting program; a restart restores the session
+tree from its snapshot and runs the record marked **chosen** —
+but only when a **trust rule** covers it. Without a rule the
+record is kept as data, the terminal comes back as a shell, and
+the server's log says why (`not_trusted`, with the program's
+name, never its command).
+
+The panel shows this surface in full: per session in the
+Sessions seat, per block in the Terminal seat, and through two
+new reads — `bin/rex-bridge resume <session_id> <block_id>` and
+`bin/rex-act resume <session_id> <block_id>`.
+
+Resume records can hold secrets — the server's own schema warns
+that a command may carry a token passed as a flag, and that the
+environment is read only for trusted records because "a value
+can hold a secret". So every read this plugin makes is shaped
+before anything displays it: secret-bearing arguments are
+masked (`•••`), the program-reported fuller command is never
+carried (only whether it differs), and the environment rides
+as variable **names** only. The raw record never reaches the
+panel, a log, or a receipt.
 
 ## Destructive actions — read this first
 
@@ -117,12 +147,15 @@ the hard way; the rule is structural here, not a setting.)
   `Content.qml` — the surfaces.
 - `bin/rex-probe` — the one-JSON status probe (server, session
   tree incl. detached blocks, creator enumeration,
-  program-status board, counts, transport mode).
+  program-status board, the redacted resume section, counts,
+  transport mode).
 - `bin/rex-act` — the panel's verbs (reads, the v0.2.0 spawn and
-  inspect verbs, + the two destructive acts; no server-stop verb
-  exists).
+  inspect verbs, the v0.4.0 `resume` read, + the two destructive
+  acts; no server-stop verb exists).
 - `bin/rex-bridge` — the socket client binary (built from
-  `bridge/`; not in git — build it per `BUILD.md`).
+  `bridge/`; not in git — build it per `BUILD.md`). Its
+  subcommands: `call`, `ping`, `config`, and (v0.4.0) `resume` —
+  the redacted program-resume read.
 - `bridge/` — the bridge's Rust crate (std-only).
 - `bin/rex-state` — panel UI state, persisted by the panel.
 - `bin/rex-update-check`, `bin/rex-plugin-update` — the

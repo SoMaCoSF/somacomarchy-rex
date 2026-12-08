@@ -26,10 +26,11 @@ import qs.Commons
 // whoami, plus the SOM-DOC-11016 update group), Sessions (the
 // session tree; create session, new window), Blocks (spawn and
 // inspect any block the server enumerates — v0.2.0), Terminal (one
-// block's screen, input, processes, program status), Status (the
-// cross-session OSC 7501 board, blocked first), Settings (the
-// server's connection config — built-in Tailscale first — v0.3.0,
-// SOM-DOC-11122). The active tab and the terminal selection
+// block's screen, input, processes, program status, and its
+// OSC 7577 program-resume records — v0.4.0, SOM-DOC-11140),
+// Status (the cross-session OSC 7501 board, blocked first),
+// Settings (the server's connection config — built-in Tailscale
+// first — v0.3.0, SOM-DOC-11122). The active tab and the terminal selection
 // persist through bin/rex-state, so the panel reopens as it was
 // left (panel standard B3/B5).
 //
@@ -110,6 +111,10 @@ Item {
   property string screenText: ""
   property var procs: null
   property var blockRecords: []
+  // The selected block's shaped resume object (v0.4.0):
+  // {records, count, chosen_index} from rex-act resume — already
+  // redacted by the data layer; null until the read lands.
+  property var blockResume: null
 
   // Blocks seat state (v0.2.0): the spawn target session, the
   // block under inspection (session.describe_block's reply), and
@@ -133,7 +138,7 @@ Item {
 
   readonly property bool busy: actProcess.running || screenProcess.running
     || procsProcess.running || statusProcess.running
-    || blocksProcess.running
+    || resumeProcess.running || blocksProcess.running
     || updateCheckProcess.running || pluginUpdateProcess.running
 
   // Every terminal block on the server, flattened for the picker
@@ -517,6 +522,7 @@ Item {
     root.screenText = ""
     root.procs = null
     root.blockRecords = []
+    root.blockResume = null
     root.saveUiSetting("termSession", sessionId)
     root.saveUiSetting("termBlock", blockId)
     if (switchTab) root.selectTab("terminal")
@@ -539,6 +545,11 @@ Item {
       statusProcess.command = [root.actPath, "status",
         root.selectedSessionId, root.selectedBlockId]
       statusProcess.running = true
+    }
+    if (!resumeProcess.running) {
+      resumeProcess.command = [root.actPath, "resume",
+        root.selectedSessionId, root.selectedBlockId]
+      resumeProcess.running = true
     }
   }
 
@@ -570,6 +581,7 @@ Item {
         root.screenText = ""
         root.procs = null
         root.blockRecords = []
+        root.blockResume = null
       }
     }
     if (root.activeTab === "terminal") root.refreshTerminal()
@@ -682,6 +694,68 @@ Item {
     return bits.join("  ·  ")
   }
 
+  // The trust verdict of one shaped resume record, in the
+  // server's own terms: trusted names the rule that covers it;
+  // untrusted names the reason the restart would skip it.
+  function resumeTrustLine(rec) {
+    if (!rec) return ""
+    if (rec.trusted) return "trusted · rule " + String(rec.rule || "?")
+    return "not trusted"
+      + (rec.untrusted_reason
+        ? " (" + String(rec.untrusted_reason) + ")" : "")
+  }
+
+  // One record as a display line. The record arrives already
+  // redacted from the data layer — the command may carry the
+  // mask, env shows as names only.
+  function resumeRecordLine(rec) {
+    var bits = [String(rec.program || "?")]
+    if (rec.chosen) bits.push("chosen")
+    bits.push(root.resumeTrustLine(rec))
+    var cmd = (rec.command || []).join(" ")
+    if (cmd) bits.push(cmd)
+    if (rec.cwd) bits.push(String(rec.cwd))
+    if (rec.reported_at) bits.push(String(rec.reported_at))
+    var line = bits.join("  ·  ")
+    if (rec.env_names && rec.env_names.length)
+      line += "\nrestart would set: " + rec.env_names.join(", ")
+        + " (values never shown)"
+    if (rec.reported_differs)
+      line += "\nthe program reported a fuller command than the"
+        + " one on record — the fuller form is never shown"
+    return line
+  }
+
+  // The per-session resume summary for the Sessions seat, read
+  // from the probe's resume section: what a restart would find
+  // in this session's terminal blocks.
+  function resumeLineForSession(sessionId) {
+    var entries = probe.resume || []
+    var mine = []
+    for (var i = 0; i < entries.length; i++)
+      if (entries[i].session_id === sessionId) mine.push(entries[i])
+    if (!mine.length) return ""
+    var records = 0
+    var chosen = null
+    var err = null
+    for (var j = 0; j < mine.length; j++) {
+      records += (mine[j].records || []).length
+      if (mine[j].chosen && !chosen) chosen = mine[j].chosen
+      if (mine[j].resume_error && !err) err = mine[j].resume_error
+    }
+    if (err && !records) return "resume: could not read (" + err + ")"
+    if (!records)
+      return "resume: no program has reported how to resume it"
+    var line = "resume: " + records + (records === 1
+      ? " record" : " records")
+    if (chosen) {
+      line += " · chosen: " + String(chosen.program || "?")
+        + " · " + root.resumeTrustLine(chosen)
+      if (chosen.cwd) line += " · " + String(chosen.cwd)
+    }
+    return line
+  }
+
   Probe {
     id: probe
     intervalSec: 5
@@ -740,6 +814,20 @@ Item {
         try {
           var r = JSON.parse(String(text || ""))
           if (r && r.ok === true) root.blockRecords = r.records || []
+        } catch (e) { /* the next cycle reads again */ }
+      }
+    }
+  }
+
+  Process {
+    id: resumeProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: function (text) {
+        try {
+          var r = JSON.parse(String(text || ""))
+          if (r && r.ok === true) root.blockResume = r.resume || null
         } catch (e) { /* the next cycle reads again */ }
       }
     }
@@ -1293,6 +1381,21 @@ Item {
                     }
                   }
 
+                  // The session's resume summary (v0.4.0): what
+                  // a restart would find in its terminal blocks —
+                  // record count, the chosen command, its trust
+                  // verdict, its directory. From the probe's
+                  // resume section, re-read on every probe cycle.
+                  Text {
+                    Layout.fillWidth: true
+                    text: root.resumeLineForSession(
+                      modelData.session_id)
+                    visible: text.length > 0
+                    color: Qt.darker(Color.foreground, 1.3)
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                  }
+
                   RowLayout {
                     Layout.fillWidth: true
                     spacing: Style.space(8)
@@ -1690,7 +1793,7 @@ Item {
             Text {
               Layout.fillWidth: true
               visible: probe.state === "up"
-              text: "One terminal block, live: its screen as text, what is running in it, what it reports about itself (OSC 7501), and a line to type into it."
+              text: "One terminal block, live: its screen as text, what is running in it, what it reports about itself (OSC 7501), the command a restart would resume in it (OSC 7577), and a line to type into it."
               color: Qt.darker(Color.foreground, 1.5)
               font.pixelSize: Style.font.caption
               wrapMode: Text.Wrap
@@ -1767,6 +1870,51 @@ Item {
                     font.pixelSize: Style.font.bodySmall
                     elide: Text.ElideRight
                   }
+                }
+              }
+            }
+
+            // This block's OSC 7577 program-resume records
+            // (v0.4.0): the command a restart would resume, the
+            // chosen record, its trust verdict and directory —
+            // shaped and redacted by the data layer (rex-act
+            // resume); secret-bearing arguments arrive masked
+            // and env arrives as names only.
+            ColumnLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(4)
+              visible: root.selectedBlockId !== ""
+
+              Text {
+                text: "Program resume (OSC 7577)"
+                color: Color.foreground
+                font.pixelSize: Style.font.body
+                font.bold: true
+              }
+
+              Text {
+                Layout.fillWidth: true
+                visible: root.blockResume !== null
+                  && (root.blockResume.records || []).length === 0
+                text: "No program in this terminal has reported"
+                  + " how to resume it — after a restart it comes"
+                  + " back as a shell."
+                color: Qt.darker(Color.foreground, 1.3)
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+              }
+
+              Repeater {
+                model: root.blockResume
+                  ? (root.blockResume.records || []) : []
+                delegate: Text {
+                  required property var modelData
+                  Layout.fillWidth: true
+                  text: root.resumeRecordLine(modelData)
+                  color: Color.foreground
+                  font.family: "monospace"
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
                 }
               }
             }

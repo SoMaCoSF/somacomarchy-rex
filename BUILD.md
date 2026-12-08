@@ -74,12 +74,20 @@ Suites:
   states. The same file carries a fake of the real wire protocol
   (a WebSocket server on a unix socket) grading the bridge path
   end to end: probe transport mode, attach ordering, spawn over
-  the socket, the bridge binary's own server.stop refusal. All
-  tests pin `REX_SOCKET`/`REX_NO_AUTOSTART` so no test can reach
-  a real server.
+  the socket, the bridge binary's own server.stop refusal. The
+  v0.4.0 additions grade the resume surface against one
+  secret-bearing fixture in all three fakes (CLI, wire socket,
+  cargo): the probe's resume section and counts, the `rex-act
+  resume` verb, the probe's resume read over the socket, and the
+  `rex-bridge resume` subcommand — every one asserting no secret
+  value survives the shaping. All tests pin
+  `REX_SOCKET`/`REX_NO_AUTOSTART` so no test can reach a real
+  server.
 - `bridge/` cargo tests — JSON and WebSocket framing vectors
   plus the protocol against an in-process fake socket server
-  (attach gate, event skipping, error mapping).
+  (attach gate, event skipping, error mapping, and the v0.4.0
+  resume read: attach-first ordering plus the redaction shaping
+  graded against the secret-bearing fixture).
 - `tests/test_rex_qml_gate.py` — the fleet QML load gate: loads
   Panel.qml, Service.qml, and Content.qml under the fleet qml-rig
   and fails on any surface error or invalid property assignment.

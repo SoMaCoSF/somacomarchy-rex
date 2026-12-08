@@ -2,6 +2,7 @@
 # Ghost Catalog: SOM-DOC-11115 | somacomarchy.rex | SoMaCoSF
 # (v0.2.0 transport + spawn enumeration: SOM-DOC-11119)
 # (v0.3.0 "config" shaping for the Settings seat: SOM-DOC-11122)
+# (v0.4.0 "resume" shaping + section: SOM-DOC-11140)
 # somacomarchy.rex probe: print ONE JSON status object for the plugin.
 #
 # Everything the QML surfaces know about the Rex server comes from
@@ -26,6 +27,8 @@
 #   block_creator.list (the spawn enumeration)
 #   session.list + session.view + session.list_blocks per session
 #   block.method program_status per terminal block (the board)
+#   block.method program_resume_records per terminal block
+#     (the resume section, redacted — see shape_resume_records)
 #
 # Contract (fixed; the panel codes against exactly this):
 #
@@ -62,8 +65,16 @@
 #               "title": str|null, "msg": str|null,
 #               "progress": int|null, "updated_at": str|null,
 #               "status_error": str|null}],
+#    "resume": [{"session_id": str, "session_label": str,
+#               "block_id": str, "block_label": str,
+#               "has_record": bool,
+#               "records": [shaped record],   # see
+#                                  # shape_resume_records — REDACTED
+#               "chosen": shaped record|null,
+#               "resume_error": str|null}],
 #    "counts": {"sessions": int, "windows": int, "blocks": int,
-#               "terminal_blocks": int, "blocked": int, "working": int},
+#               "terminal_blocks": int, "blocked": int, "working": int,
+#               "resume_records": int, "resumable_blocks": int},
 #    "transport": {"mode": "bridge"|"cli"|"mixed",
 #                  "fallbacks": int},
 #    "config": {...}|null}        # v0.3.0: shape_config(status,
@@ -79,6 +90,15 @@
 # plus one "none" entry per terminal block that has reported no
 # record. It is sorted blocked first, then error, working, done,
 # idle, none — the STATUS tab renders it in this order.
+#
+# The resume section (v0.4.0) holds one entry per terminal block
+# carrying its OSC 7577 program-resume records, shaped by
+# shape_resume_records — the binding redaction rule lives there:
+# resume commands and env values can hold secrets, so commands
+# are masked where they carry them, reported_command is never
+# carried (only whether it differs), and env rides as variable
+# names only. bin/rex-bridge's `resume` subcommand applies the
+# identical shaping on the socket path.
 #
 # A field the probe could not read stays null; the surfaces say so.
 
@@ -375,9 +395,171 @@ def build_board(sessions):
     return board
 
 
+# ---------------------------------------------------------------
+# Program resume (OSC 7577) shaping — the binding redaction rule.
+#
+# A resume record is a command the server may run later, and the
+# server's own schema warns twice that it can hold secrets ("a
+# token passed as a flag"; of reported_command: "It can hold a
+# secret, so don't log it"; of env: "A value can hold a secret").
+# So the shaped form the panel, the logs, and every receipt ever
+# see is: the command with secret-bearing arguments masked, the
+# reported_command dropped entirely (only whether it differs),
+# and env reduced to variable names. bin/rex-bridge's `resume`
+# subcommand implements the identical rule in Rust; the test
+# suites grade both against the same secret-bearing fixture.
+
+MASK = "•••"
+_SECRET_SUBSTRINGS = ("token", "secret", "passw", "auth",
+                      "credential", "api-key", "api_key")
+_TOKEN_PREFIXES = ("sk-", "ghp_", "gho_", "github_pat_", "AKIA",
+                   "xoxb-", "xoxp-")
+_TOKEN_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    "0123456789_-.")
+
+
+def _is_secret_flag(flag):
+    """A flag whose value is a secret: --token, --api-key,
+    --password, --auth-token, --client-secret, ..."""
+    if not isinstance(flag, str) or not flag.startswith("-"):
+        return False
+    name = flag.lstrip("-").lower()
+    if not name:
+        return False
+    return (name == "key"
+            or any(s in name for s in _SECRET_SUBSTRINGS)
+            or name.endswith("-key") or name.endswith("_key"))
+
+
+def _looks_like_token(arg):
+    """An argument that is itself an opaque credential: a known
+    provider prefix, or a long single-token run of the credential
+    alphabet holding both letters and digits."""
+    for prefix in _TOKEN_PREFIXES:
+        if arg.startswith(prefix) and len(arg) >= 8:
+            return True
+    if len(arg) < 20:
+        return False
+    if any(c not in _TOKEN_CHARS for c in arg):
+        return False
+    return (any(c.isdigit() for c in arg)
+            and any(c.isalpha() for c in arg))
+
+
+def redact_command(command):
+    """(redacted args, whether anything was masked). The program
+    itself (element 0) is never masked — the schema says to show
+    it to name the record."""
+    out = []
+    masked_any = False
+    prev_secret_flag = False
+    for i, raw in enumerate(command or []):
+        arg = raw if isinstance(raw, str) else str(raw)
+        if i == 0:
+            out.append(arg)
+            prev_secret_flag = (_is_secret_flag(arg)
+                                and "=" not in arg)
+            continue
+        masked = prev_secret_flag
+        if not masked and "=" in arg:
+            key = arg.split("=", 1)[0]
+            if _is_secret_flag(key):
+                out.append(key + "=" + MASK)
+                masked_any = True
+                prev_secret_flag = False
+                continue
+        if not masked and _looks_like_token(arg):
+            masked = True
+        if masked:
+            out.append(MASK)
+            masked_any = True
+        else:
+            out.append(arg)
+        prev_secret_flag = _is_secret_flag(arg) and "=" not in arg
+    return out, masked_any
+
+
+def shape_resume_records(reply):
+    """program_resume_records reply -> the redacted read model:
+    {"records": [...], "count": int, "chosen_index": int|None}.
+    Each record: program, cwd, chosen, trusted, rule,
+    untrusted_reason, source, reported_at, owner {pid, name},
+    command (redacted), command_masked, reported_differs,
+    env_names, env_count. reported_command is never carried."""
+    records = []
+    chosen_index = None
+    for i, rec in enumerate((reply or {}).get("records") or []):
+        if not isinstance(rec, dict):
+            continue
+        command = rec.get("command") or []
+        redacted, masked_any = redact_command(command)
+        reported = rec.get("reported_command")
+        env_names = []
+        for entry in rec.get("env") or []:
+            text = entry if isinstance(entry, str) else str(entry)
+            env_names.append(text.split("=", 1)[0])
+        owner = rec.get("owner") or {}
+        if rec.get("chosen") and chosen_index is None:
+            chosen_index = i
+        records.append({
+            "program": rec.get("program"),
+            "cwd": rec.get("cwd"),
+            "chosen": bool(rec.get("chosen")),
+            "trusted": bool(rec.get("trusted")),
+            "rule": rec.get("rule"),
+            "untrusted_reason": rec.get("untrusted_reason"),
+            "source": rec.get("source"),
+            "reported_at": rec.get("reported_at"),
+            "owner": {"pid": owner.get("pid"),
+                      "name": owner.get("name")},
+            "command": redacted,
+            "command_masked": masked_any,
+            "reported_differs": (reported is not None
+                                 and reported != command),
+            "env_names": env_names,
+            "env_count": len(env_names),
+        })
+    return {"records": records, "count": len(records),
+            "chosen_index": chosen_index}
+
+
+def build_resume(sessions):
+    """One entry per terminal block: its shaped resume records
+    and the chosen one lifted out for the session-level line.
+    A per-block read failure degrades to resume_error, never to
+    a failed probe."""
+    entries = []
+    for sess in sessions:
+        for blk in session_blocks(sess):
+            if blk["creator_name"] != TERMINAL_CREATOR:
+                continue
+            entry = {"session_id": sess["session_id"],
+                     "session_label": sess["label"],
+                     "block_id": blk["block_id"],
+                     "block_label": blk["label"],
+                     "has_record": False, "records": [],
+                     "chosen": None, "resume_error": None}
+            try:
+                reply = block_method(sess["session_id"],
+                                     blk["block_id"],
+                                     "program_resume_records")
+                shaped = shape_resume_records(reply)
+                entry["records"] = shaped["records"]
+                entry["has_record"] = bool(shaped["records"])
+                if shaped["chosen_index"] is not None:
+                    entry["chosen"] = shaped["records"][
+                        shaped["chosen_index"]]
+            except Exception as exc:  # per-block degrade
+                entry["resume_error"] = str(exc)
+            entries.append(entry)
+    return entries
+
+
 def empty_counts():
     return {"sessions": 0, "windows": 0, "blocks": 0,
-            "terminal_blocks": 0, "blocked": 0, "working": 0}
+            "terminal_blocks": 0, "blocked": 0, "working": 0,
+            "resume_records": 0, "resumable_blocks": 0}
 
 
 def main():
@@ -390,6 +572,7 @@ def main():
         "sessions": [],
         "creators": [],
         "board": [],
+        "resume": [],
         "counts": empty_counts(),
         "transport": {"mode": "cli", "fallbacks": 0},
         "config": None,
@@ -432,6 +615,7 @@ def main():
         sessions = shape_sessions(listing.get("sessions"))
         result["sessions"] = sessions
         result["board"] = build_board(sessions)
+        result["resume"] = build_resume(sessions)
         counts = empty_counts()
         counts["sessions"] = len(sessions)
         for sess in sessions:
@@ -445,6 +629,15 @@ def main():
                                 if e["state"] == "blocked")
         counts["working"] = sum(1 for e in result["board"]
                                 if e["state"] == "working")
+        counts["resume_records"] = sum(
+            len(e["records"]) for e in result["resume"])
+        # A block is resumable when a restart would actually run
+        # a program in it: a chosen record that a trust rule
+        # covers. A chosen-but-untrusted record restores the
+        # terminal to a shell and runs nothing.
+        counts["resumable_blocks"] = sum(
+            1 for e in result["resume"]
+            if e["chosen"] and e["chosen"]["trusted"])
         result["counts"] = counts
     except Exception as exc:
         if server["error"] is None:

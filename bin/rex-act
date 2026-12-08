@@ -3,6 +3,7 @@
 # somacomarchy.rex action verb: the panel's hands.
 # (v0.2.0 spawn verbs: SOM-DOC-11119)
 # (v0.3.0 Settings-seat config verbs: SOM-DOC-11122)
+# (v0.4.0 resume verb: SOM-DOC-11140)
 #
 # Every panel action runs through this script, over the probe's
 # transport: bin/rex-bridge (the server's own socket protocol)
@@ -24,6 +25,12 @@
 #       -> {ok, process}    (terminal.process reply, verbatim)
 #   rex-act status <session_id> <block_id>
 #       -> {ok, records}    (terminal.program_status records)
+#   rex-act resume <session_id> <block_id>
+#       -> {ok, resume}     (terminal.program_resume_records,
+#          shaped REDACTED by the probe's shape_resume_records —
+#          the same shaping bin/rex-bridge's resume subcommand
+#          applies: secret-bearing arguments masked,
+#          reported_command never carried, env as names only)
 #   rex-act create-session [label]
 #       -> {ok, session_id, initial_windows}
 #          Creates the session with one window holding one terminal
@@ -192,6 +199,11 @@ def main(argv):
             reply = block_method(args[0], args[1], "program_status")
             return out({"ok": True,
                         "records": reply.get("records") or []})
+        if verb == "resume" and len(args) == 2:
+            reply = block_method(args[0], args[1],
+                                 "program_resume_records")
+            return out({"ok": True,
+                        "resume": _probe.shape_resume_records(reply)})
         if verb == "create-session":
             label = args[0] if args else ""
             payload = {"initial_windows": [{

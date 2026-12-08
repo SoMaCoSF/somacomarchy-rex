@@ -1,6 +1,6 @@
 [package]
 name = "rex-bridge"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "somacomarchy.rex bridge: speaks the Rex server's rex.control.v1 WebSocket protocol over its unix socket, so the panel's scripts ride the socket instead of shelling to the rex CLI per call."
 license = "Apache-2.0"
