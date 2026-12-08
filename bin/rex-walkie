@@ -31,6 +31,17 @@ Verbs (one JSON object on stdout; exit 0 handled, 2 usage,
   rex-walkie capture --seconds N --out WAV   (pw-record, box seat)
   rex-walkie inbox                    received bursts on this seat
   rex-walkie status                   seat + walkie stream counts
+  rex-walkie bridge status            Blip gateway config + gate
+  rex-walkie bridge configure --bin-dir D --chat ID
+                                      [--bridge-conf P] [--no-window]
+                                      [--approve-seconds N]
+  rex-walkie bridge clear             remove the gateway config
+  rex-walkie bridge invite --to T [--service S] | --chat-id ID
+                                      escalate to a FaceTime link
+                                      call via the Blip bridge;
+                                      stdin line "leave" ends it
+  rex-walkie bridge join              read a FaceTime join URL
+                                      from stdin and open it
   rex-walkie receipts [n]             walkie-* receipts tail
 
 Seat state lives at <plugin state>/walkie-seat/ (identity seeds
@@ -38,6 +49,17 @@ Seat state lives at <plugin state>/walkie-seat/ (identity seeds
 Receipts ride the plugin receipts log with kinds walkie-* —
 metadata only: seats, pins, frame counts, durations, hashes of
 audio (never audio, never transcripts).
+
+  BRIDGE  the video channel class, carried as an escalation to
+         a FaceTime Web Link through Blip by Fred Nix (nixfred/
+         blip, MIT) — bin/walkie_blip.py drives the bridge tools
+         in the seat's configured gateway bin dir (create -> send
+         -> host, the coordinator's flow), honoring Blip's own
+         facetime=on gate in bridge.conf and its strict join-URL
+         validation. URLs travel on stdin, never argv. A seat
+         with no gateway configured refuses the video class
+         uniformly (exit 3), the way unenrolled seats are
+         refused. Gateway config: <seat dir>/bridge.json (0600).
 """
 
 import json
@@ -47,9 +69,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stream_common as sc  # noqa: E402
+import walkie_blip as wb  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRAME_BYTES = 3200  # 100 ms of s16le 16 kHz mono
@@ -289,6 +313,295 @@ def cmd_call(peer, send_wavs, play, caption):
 
 
 # ------------------------------------------------------------------
+# bridge — the Blip FaceTime escalation (SOM-DOC-11177)
+# ------------------------------------------------------------------
+
+def bridge_cfg_path():
+    return os.path.join(seat_dir(), "bridge.json")
+
+
+def seat_name():
+    code, status = run_core(core_args(["status"]))
+    return status.get("seat") if status.get("ok") else None
+
+
+def bridge_id(seat):
+    return f"{seat or 'seat'}-blip-{int(time.time())}-" \
+           f"{os.urandom(3).hex()}"
+
+
+def cmd_bridge_status():
+    cfg = wb.load_gateway(seat_dir())
+    if not cfg:
+        return out({"ok": True, "verb": "bridge.status",
+                    "configured": False, "gate": "unconfigured"})
+    return out({"ok": True, "verb": "bridge.status",
+                "configured": True, "gate": wb.gate_state(cfg),
+                "bin_dir": cfg.get("bin_dir"),
+                "chat_sha256": wb.sha_tag(cfg.get("chat") or "", 12),
+                "window": bool(cfg.get("window", True)),
+                "bridge_conf": cfg.get("bridge_conf")
+                or os.path.expanduser(wb.DEFAULT_CONF)})
+
+
+def cmd_bridge_configure(bin_dir, chat, bridge_conf, window,
+                         approve_seconds):
+    if not bin_dir or not os.path.isabs(bin_dir):
+        return out({"ok": False, "error": "bin-dir must be absolute"}, 2)
+    if not chat:
+        return out({"ok": False, "error": "chat is required"}, 2)
+    for tool in ("imsg-facetime", "imsg-send"):
+        path = os.path.join(bin_dir, tool)
+        if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+            return out({"ok": False,
+                        "error": f"{tool} not executable in bin-dir"}, 2)
+    cfg = {"bin_dir": bin_dir, "chat": chat,
+           "bridge_conf": bridge_conf
+           or os.path.expanduser(wb.DEFAULT_CONF),
+           "window": bool(window), "approve_limit": 1,
+           "approve_seconds": int(approve_seconds)}
+    os.makedirs(seat_dir(), exist_ok=True)
+    sc.save_json(bridge_cfg_path(), cfg)
+    os.chmod(bridge_cfg_path(), 0o600)
+    sc.log_receipt("walkie-bridge-configure", {
+        "seat": seat_name(), "bin_dir": bin_dir,
+        "chat_sha256": wb.sha_tag(chat, 12),
+        "gate": wb.gate_state(cfg), "window": cfg["window"]})
+    return out({"ok": True, "verb": "bridge.configure",
+                "gate": wb.gate_state(cfg), "window": cfg["window"]})
+
+
+def cmd_bridge_clear():
+    path = bridge_cfg_path()
+    was = os.path.exists(path)
+    if was:
+        os.remove(path)
+    sc.log_receipt("walkie-bridge-clear", {"seat": seat_name(),
+                                           "was": was})
+    return out({"ok": True, "verb": "bridge.clear", "was": was})
+
+
+def _bridge_refuse(seat, reason, obj, code, stage=""):
+    sc.log_receipt("walkie-bridge-refused", {
+        "seat": seat, "reason": reason, "stage": stage})
+    return out(obj, code)
+
+
+def cmd_bridge_invite(target_args_raw, service):
+    seat = seat_name()
+    cfg = wb.load_gateway(seat_dir())
+    if not cfg:
+        # No gateway configured: the video class refuses uniformly,
+        # the way unenrolled seats are refused (SOM-DOC-11170).
+        return _bridge_refuse(
+            seat, "no-gateway",
+            {"bridge": "refused", "error": "Refused"}, 3)
+    if wb.gate_state(cfg) != "on":
+        sys.stderr.write(
+            "imsg-facetime: FaceTime is off — set facetime=on in "
+            "bridge.conf to enable\n")
+        return _bridge_refuse(
+            seat, "gate-off",
+            {"ok": False, "error": "facetime gate is off"},
+            wb.EX_CONFIG, "gate")
+    args = list(target_args_raw)
+    if service:
+        args += ["--service", service]
+    try:
+        target_args = wb.validate_target_args(args)
+    except wb.BridgeError as e:
+        return _bridge_refuse(seat, e.reason,
+                              {"ok": False, "error": str(e)},
+                              e.code, "target")
+    client = wb.BlipClient(cfg)
+    bid = bridge_id(seat)
+    started = time.time()
+    phases = []
+    url = None
+    host = None
+    browser_proc = None
+    approved = [0]
+    stop = {"why": None}
+
+    def emit(obj):
+        print(json.dumps(obj), flush=True)
+
+    try:
+        emit({"event": "creating"})
+        url = client.create_link()
+        phases.append("creating")
+        emit({"event": "sending"})
+        client.send_link(target_args, url)
+        phases.append("sending")
+        if cfg.get("window", True):
+            emit({"event": "opening"})
+            browser_proc = client.open_window(
+                url, os.path.join(seat_dir(), "blip-facetime-browser"))
+            if browser_proc is not None:
+                phases.append("opening")
+        emit({"event": "hosting"})
+        phases.append("hosting")
+        sc.append_envelope(
+            sc.raw_path("walkie"), "walkie",
+            {"type": "bridge.open", "bridge": bid, "seat": seat,
+             "classes": ["video"], "gateway": "blip",
+             "url_sha256": wb.sha_tag(url)})
+        sc.log_receipt("walkie-bridge-invite", {
+            "seat": seat, "bridge": bid,
+            "target_sha256": wb.sha_tag(target_args[1], 12),
+            "service": service, "phases": phases,
+            "url_sha256": wb.sha_tag(url)})
+
+        def on_event(ev):
+            emit({"event": ev["event"]})
+            if ev["event"] == "approved":
+                approved[0] = int(ev.get("approved") or 1)
+                sc.log_receipt("walkie-bridge-approved", {
+                    "seat": seat, "bridge": bid,
+                    "approved": approved[0]})
+
+        host = client.host_session(
+            url, cfg.get("approve_limit", 1),
+            cfg.get("approve_seconds", 90), on_event)
+
+        def _sigterm(signum, frame):
+            stop["why"] = "signal"
+
+        old_term = signal.signal(signal.SIGTERM, _sigterm)
+        old_int = signal.signal(signal.SIGINT, _sigterm)
+        try:
+            import select as _select
+            while True:
+                if stop["why"]:
+                    break
+                if host.proc.poll() is not None:
+                    stop["why"] = "host-exit"
+                    break
+                if browser_proc is not None \
+                        and browser_proc.poll() is not None:
+                    stop["why"] = "window-close"
+                    break
+                ready, _, _ = _select.select([sys.stdin], [], [], 0.2)
+                if ready:
+                    line = sys.stdin.readline()
+                    if not line:
+                        stop["why"] = "leave"
+                        break
+                    t = line.strip().lower()
+                    if t in ("leave", "stop") or '"leave"' in t:
+                        stop["why"] = "leave"
+                        break
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+        emit({"event": "ending"})
+        host.leave()
+        try:
+            code, err = host.wait(timeout=15)
+        except Exception:
+            host.proc.kill()
+            code, err = host.wait(timeout=5)
+        if browser_proc is not None and browser_proc.poll() is None \
+                and stop["why"] != "window-close":
+            browser_proc.terminate()
+        duration = round(time.time() - started, 1)
+        sc.append_envelope(
+            sc.raw_path("walkie"), "walkie",
+            {"type": "bridge.close", "bridge": bid, "seat": seat,
+             "duration_s": duration, "approved": approved[0],
+             "ended_by": stop["why"]})
+        sc.log_receipt("walkie-bridge-close", {
+            "seat": seat, "bridge": bid, "duration_s": duration,
+            "approved": approved[0], "ended_by": stop["why"],
+            "host_exit": code})
+        emit({"event": "ended"})
+        if code != 0:
+            sys.stderr.write(wb.failure_label(code, err) + "\n")
+            sc.log_receipt("walkie-bridge-error", {
+                "seat": seat, "bridge": bid, "stage": "host",
+                "code": code})
+            return out({"ok": False, "verb": "bridge.invite",
+                        "bridge": bid, "error": "host failed",
+                        "host_exit": code}, code if code else 2)
+        return out({"ok": True, "verb": "bridge.invite", "bridge": bid,
+                    "approved": approved[0], "duration_s": duration,
+                    "ended_by": stop["why"]})
+    except wb.BridgeError as e:
+        if host is not None:
+            host.leave()
+        if browser_proc is not None and browser_proc.poll() is None:
+            browser_proc.terminate()
+        sys.stderr.write(str(e) + "\n")
+        sc.log_receipt("walkie-bridge-error", {
+            "seat": seat, "bridge": bid, "stage": e.stage,
+            "code": e.code, "reason": e.reason})
+        return out({"ok": False, "verb": "bridge.invite",
+                    "bridge": bid, "error": str(e)}, e.code)
+
+
+def cmd_bridge_join():
+    # Blip's discipline: URLs travel on stdin, never argv.
+    url = sys.stdin.read().strip()
+    seat = seat_name()
+    if not wb.is_facetime_url(url):
+        sys.stderr.write(
+            "facetime: expected a valid "
+            "https://facetime.apple.com/join#... URL\n")
+        return _bridge_refuse(
+            seat, "bad-url",
+            {"ok": False, "error": "invalid FaceTime URL"},
+            wb.EX_USAGE, "join")
+    cfg = wb.load_gateway(seat_dir())
+    opened = False
+    if not cfg or cfg.get("window", True):
+        client = wb.BlipClient(cfg or {})
+        proc = client.open_window(
+            url, os.path.join(seat_dir(), "blip-facetime-browser"))
+        opened = proc is not None
+    sc.log_receipt("walkie-bridge-join", {
+        "seat": seat, "url_sha256": wb.sha_tag(url),
+        "window": "opened" if opened else "skipped"})
+    return out({"ok": True, "verb": "bridge.join",
+                "window": "opened" if opened else "skipped"})
+
+
+def cmd_bridge(rest):
+    if not rest:
+        sys.stderr.write(__doc__)
+        return 2
+    sub, args = rest[0], rest[1:]
+
+    def vals(flag):
+        return [args[i + 1] for i in range(len(args) - 1)
+                if args[i] == flag]
+
+    def val(flag, default=None):
+        v = vals(flag)
+        return v[0] if v else default
+
+    if sub == "status":
+        return cmd_bridge_status()
+    if sub == "configure":
+        return cmd_bridge_configure(
+            val("--bin-dir", ""), val("--chat", ""),
+            val("--bridge-conf"), "--no-window" not in args,
+            int(val("--approve-seconds", "90")))
+    if sub == "clear":
+        return cmd_bridge_clear()
+    if sub == "invite":
+        target = []
+        if val("--to"):
+            target = ["--to", val("--to")]
+        elif val("--chat-id"):
+            target = ["--chat-id", val("--chat-id")]
+        return cmd_bridge_invite(target, val("--service"))
+    if sub == "join":
+        return cmd_bridge_join()
+    sys.stderr.write(__doc__)
+    return 2
+
+
+# ------------------------------------------------------------------
 # capture / inbox / status / receipts
 # ------------------------------------------------------------------
 
@@ -330,7 +643,8 @@ def cmd_inbox():
 
 def cmd_status():
     code, status = run_core(core_args(["status"]))
-    blocks = {"call.open": 0, "walkie.frame": 0, "call.close": 0}
+    blocks = {"call.open": 0, "walkie.frame": 0, "call.close": 0,
+              "bridge.open": 0, "bridge.close": 0}
     raw = os.path.join(sc.plugin_state_dir(), "streams", "walkie",
                        "raw.jsonl")
     total = 0
@@ -385,6 +699,8 @@ def main(argv):
     if verb == "call" and rest:
         return cmd_call(rest[0], vals("--send"), "--play" in rest,
                         "--caption" in rest)
+    if verb == "bridge":
+        return cmd_bridge(rest)
     if verb == "capture":
         return cmd_capture_run(int(val("--seconds", "3")),
                                val("--out", "capture.wav"))

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+# STAND-IN — NOT Blip, NOT a Mac, NOT FaceTime.
+#
+# Implements the documented stdin/stdout shapes of nixfred/blip's
+# Mac bridge tool `imsg-facetime` (MIT, Fred Nix; shapes read from
+# bridge/mac/imsg-facetime at HEAD 232f632) so the walkie bridge
+# client (SOM-DOC-11177) can be exercised at protocol level with
+# no Mac gateway in the fleet. It creates nothing real, joins
+# nothing, and sends nothing; its "link" is a syntactically valid
+# facetime.apple.com join URL with a STANDIN token that resolves
+# nowhere.
+#
+# Modes (env):
+#   BLIP_STANDIN_BAD_URL=1    create prints an invalid URL
+#   BLIP_STANDIN_HOST_MODE    host behaviour: approve (default),
+#                             refuse (exit 69, unavailable),
+#                             silent (joined only, never approves)
+# Records land in $BLIP_STANDIN_SPOOL (default: alongside this
+# file) as host-request.json — the request line the host received.
+
+import json
+import os
+import re
+import select
+import sys
+import time
+
+FT_URL_RE = re.compile(
+    r"^https://facetime\.apple\.com/join#[A-Za-z0-9=&_%+\-./]+$")
+SPOOL = os.environ.get("BLIP_STANDIN_SPOOL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "spool")
+
+
+def spool(name, obj):
+    os.makedirs(SPOOL, exist_ok=True)
+    with open(os.path.join(SPOOL, name), "a") as fh:
+        fh.write(json.dumps(obj) + "\n")
+
+
+def create(argv):
+    if "--yes" not in argv:
+        print(json.dumps({"ok": True, "dry_run": True}))
+        return 0
+    if os.environ.get("BLIP_STANDIN_BAD_URL"):
+        url = "https://example.com/join#not-a-facetime-link"
+    else:
+        token = "STANDIN" + str(int(time.time() * 1000))[-9:]
+        url = "https://facetime.apple.com/join#" + token
+    print(json.dumps({"ok": True, "url": url, "seconds": 0.1,
+                      "stand_in": True}))
+    return 0
+
+
+def host(argv):
+    if "--url-stdin" not in argv:
+        sys.stderr.write("imsg-facetime: host requires --url-stdin\n")
+        return 64
+    line = sys.stdin.readline()
+    try:
+        req = json.loads(line)
+    except Exception:
+        sys.stderr.write("imsg-facetime: expected JSON request\n")
+        return 64
+    url = req.get("url") or ""
+    if not (isinstance(url, str) and len(url) <= 512
+            and FT_URL_RE.match(url)):
+        sys.stderr.write("imsg-facetime: invalid FaceTime URL\n")
+        return 64
+    spool("host-request.json", req)
+    mode = os.environ.get("BLIP_STANDIN_HOST_MODE", "approve")
+    if mode == "refuse":
+        sys.stderr.write("imsg-facetime: FaceTime unavailable\n")
+        return 69
+    print(json.dumps({"ok": True, "event": "joined"}), flush=True)
+    approved = 0
+    if mode == "approve":
+        approved = 1
+        print(json.dumps({"ok": True, "event": "approved",
+                          "approved": approved}), flush=True)
+    # Anchor until {"cmd": "leave"} or stdin EOF, like the real host.
+    while True:
+        ready, _, _ = select.select([sys.stdin], [], [], 30)
+        if not ready:
+            break
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            cmd = json.loads(line)
+        except Exception:
+            continue
+        if cmd.get("cmd") == "leave":
+            break
+    print(json.dumps({"ok": True, "event": "left",
+                      "approved": approved}), flush=True)
+    return 0
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] == ["create"]:
+        return create(argv[1:])
+    if argv[:1] == ["host"]:
+        return host(argv[1:])
+    sys.stderr.write("imsg-facetime: usage: create|host\n")
+    return 64
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

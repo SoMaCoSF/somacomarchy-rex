@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+# STAND-IN — NOT Blip, NOT a Mac, sends NOTHING.
+#
+# Implements the invocation shape of nixfred/blip's `imsg-send`
+# as the coordinator drives it (<targetArgs> --yes --text-stdin
+# --keep-dashes, payload on stdin). The payload is recorded to
+# $BLIP_STANDIN_SPOOL/send.jsonl as a hash + length only, so an
+# exercise can prove the URL that was "sent" is the URL the host
+# received without any message text touching disk — Blip's own
+# rule, kept in the stand-in.
+#
+# Modes (env): BLIP_STANDIN_SEND_FAIL=1 -> stderr + exit 75.
+
+import hashlib
+import json
+import os
+import sys
+
+SPOOL = os.environ.get("BLIP_STANDIN_SPOOL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "spool")
+
+
+def main():
+    argv = sys.argv[1:]
+    if "--text-stdin" not in argv:
+        sys.stderr.write("imsg-send: expected --text-stdin\n")
+        return 64
+    text = sys.stdin.read()
+    if os.environ.get("BLIP_STANDIN_SEND_FAIL"):
+        sys.stderr.write("imsg-send: could not send (stand-in failure)\n")
+        return 75
+    os.makedirs(SPOOL, exist_ok=True)
+    with open(os.path.join(SPOOL, "send.jsonl"), "a") as fh:
+        fh.write(json.dumps({
+            "argv": argv, "stand_in": True,
+            "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "text_len": len(text)}) + "\n")
+    print(json.dumps({"ok": True, "stand_in": True}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

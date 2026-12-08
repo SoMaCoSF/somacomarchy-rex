@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+# STAND-IN browser for the walkie bridge exercise (SOM-DOC-11177).
+#
+# Occupies the `chromium` name on the exercise PATH only: records
+# its argv to $BLIP_STANDIN_SPOOL/browser.jsonl, then sleeps until
+# killed — the lifetime shape of the real Chromium --app window
+# the bridge client manages. Opens nothing, renders nothing.
+
+import json
+import os
+import sys
+import time
+
+SPOOL = os.environ.get("BLIP_STANDIN_SPOOL") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "spool")
+
+
+def main():
+    os.makedirs(SPOOL, exist_ok=True)
+    with open(os.path.join(SPOOL, "browser.jsonl"), "a") as fh:
+        fh.write(json.dumps({"argv": sys.argv[1:], "stand_in": True,
+                             "pid": os.getpid()}) + "\n")
+    try:
+        while True:
+            time.sleep(60)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
