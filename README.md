@@ -105,6 +105,35 @@ carried (only whether it differs), and the environment rides
 as variable **names** only. The raw record never reaches the
 panel, a log, or a receipt.
 
+## Desks: named seat compositions (v0.6.1)
+
+A desk is a named layout of modules summoned as one unit.
+One desk is defined today — **ando**, the comms desk: the
+Ando webapp window composed with the Conversation, Main and
+Hexapex panels around it, on station 2 (a dedicated yakumy
+station row; DP-1 carries the desk, eDP-1 stays clear).
+
+```
+bin/rex-desk up [ando]     compose the desk
+bin/rex-desk down [ando]   dismiss it: panels hidden, the
+                           Ando window returned to the
+                           workspace it was taken from, the
+                           previous station restored
+bin/rex-desk probe [ando]  per-module state, read-only
+bin/rex-desk               = probe
+```
+
+The composition rides the box's existing grammar only —
+`omarchy-shell shell summon`, `yakumy.station
+switchStation`, the shell's `setPluginEnabled` (the desk
+enables Hexapex through it when the plugin is installed but
+disabled, and receipts the act), and hyprctl window moves.
+No module is modified. Every up/down fires a standup
+statement (SOM-DOC-11143 schema, §4 verdict math) into
+`~/.local/state/omarchy/rex/desks/` and lands it in
+imbuuid-mem through mem's own verbs, best-effort.
+(SOM-DOC-11176.)
+
 ## Restarts: the guard, the receipts, the standup (v0.4.1)
 
 A Rex server restart used to be something the panel merely

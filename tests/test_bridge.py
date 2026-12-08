@@ -680,14 +680,14 @@ class TestUpdateCheck(BridgeCase):
     def test_newer_upstream_is_available(self):
         up = os.path.join(self.tmp.name, "manifest.json")
         with open(up, "w") as fh:
-            json.dump({"version": "0.6.1"}, fh)
+            json.dump({"version": "0.6.2"}, fh)
         proc = self.run_bin(
             "rex-update-check",
             env_extra={"REX_PLUGIN_RAW_URL": "file://" + up})
         data = json.loads(proc.stdout)
         self.assertEqual(data["state"], "available")
         self.assertEqual(data["components"][0]["current"]["version"],
-                         "0.6.0")
+                         "0.6.1")
 
 
 class TestActSpawn(BridgeCase):
@@ -1326,7 +1326,7 @@ class TestTsGuard(DynCase):
         standup = out["standup"]
         self.assertIsNotNone(standup)
         self.assertEqual(standup["schema"], 1)
-        self.assertEqual(standup["plugin"]["version"], "0.6.0")
+        self.assertEqual(standup["plugin"]["version"], "0.6.1")
         self.assertEqual(standup["restart"]["from_instance"],
                          "inst-1")
         self.assertEqual(standup["restart"]["to_instance"],

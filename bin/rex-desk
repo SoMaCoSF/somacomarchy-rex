@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+# Ghost Catalog: SOM-DOC-11176 | somacomarchy.rex | SoMaCoSF
+# somacomarchy.rex desk verb: named seat compositions.
+#
+# A desk is a named layout of modules that belong together on
+# the desktop, summoned as one unit and dismissed as one unit.
+# The one desk defined today is "ando" (founder directive,
+# 2026-12-08): the Ando webapp window (their client, seated by
+# the box's webapp grammar) composed with the fleet's own
+# panels around it, on a dedicated yakumy station row.
+#
+#   rex-desk up [ando]     compose the desk: switch to the
+#                          desk's station, place the Ando
+#                          window on the desk workspace,
+#                          summon the desk's panels there.
+#   rex-desk down [ando]   dismiss: hide the panels, return
+#                          the Ando window to the workspace
+#                          the desk took it from, switch back
+#                          to the station the desk took over
+#                          from.
+#   rex-desk probe [ando]  read-only: per-module state, the
+#                          desk's saved state, and the latest
+#                          desk standup statement.
+#   rex-desk               = probe.
+#
+# The composition rides only existing grammar, surveyed live
+# before building (SOM-DOC-11176): panels summon through
+# `omarchy-shell shell summon <id>` and are ordinary Hyprland
+# clients (class org.quickshell, title = panel name); stations
+# switch through `omarchy-shell yakumy.station switchStation`;
+# a disabled fleet plugin enables through `omarchy-shell
+# shell setPluginEnabled <id> true`; the Ando window is an
+# ordinary Hyprland client (its webapp class) and moves with
+# hyprctl dispatch. No module is modified: the Ando seat, the
+# Conversation panel, the Main panel and the Hexapex panel are
+# composed, never edited.
+#
+# Every up/down fires a standup statement in the fleet
+# standard's schema (SOM-DOC-11143, schema
+# somacomarchy.standup/1, verdict math = its section 4 table)
+# into the Rex state dir (desks/<desk>-standup.json + the
+# append-only -log.jsonl) and lands it in imbuuid-mem through
+# mem's own verbs, best-effort, the outcome a field. The
+# trigger values "desk-up"/"desk-down" extend the standard's
+# trigger set for composition acts; the extension is named in
+# BUILD-NOTE-11176.
+#
+# One JSON object on stdout per call; exit 0 on every handled
+# path (a module that refuses is a handled path, reported in
+# the result); exit 2 only for bad usage.
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DESKS = {
+    "ando": {
+        "station": 2,
+        "ando": {
+            "class": "chrome-app.ando.so__somaco-Default",
+            "launch": ["omarchy-launch-webapp",
+                       "https://app.ando.so/somaco"],
+            "monitor_name": "DP-1",
+        },
+        "panels": [
+            {"id": "somacomarchy.conversation", "title": "Conversation",
+             "enable_if_disabled": False},
+            {"id": "somacomarchy.main", "title": "Main",
+             "enable_if_disabled": False},
+            {"id": "somacomarchy.hexapex", "title": "Hexapex",
+             "enable_if_disabled": True},
+        ],
+    },
+}
+
+STANDUP_KIND = "standup"
+STANDUP_SOURCE = "somacomarchy.rex"
+STANDUP_KIND_DESC = ("Restart standup statements: a stack "
+                     "element's state, checked across a restart "
+                     "and stated with its verdict.")
+
+
+# ----------------------------------------------------------------
+# small helpers
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def plugin_version():
+    try:
+        with open(os.path.join(HERE, "..", "manifest.json")) as fh:
+            return json.load(fh).get("version") or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def plugin_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "omarchy", "rex")
+
+
+def desk_dir():
+    path = os.path.join(plugin_state_dir(), "desks")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def load_json_file(path):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
+def save_json_file(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=1, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def extract_json(text):
+    """Parse JSON from a command's stdout, tolerating leading
+    non-JSON noise (the shell's Qt locale warning rides stdout
+    on some calls)."""
+    if not text:
+        return None
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    for opener in ("{", "["):
+        idx = text.find(opener)
+        if idx >= 0:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(text[idx:])
+                return obj
+            except ValueError:
+                continue
+    return None
+
+
+# ----------------------------------------------------------------
+# transport: every outside call goes through here, so the test
+# suite can drive the orchestrator with a fake box.
+
+class RealTransport:
+    def __init__(self):
+        self.env = self._provision_env()
+
+    @staticmethod
+    def _provision_env():
+        """omarchy-shell needs OMARCHY_PATH; hyprctl needs the
+        runtime dir + instance signature. Inside a panel the
+        shell provides all three; from a terminal or SSH they
+        are absent, so the verb provisions what is unset."""
+        env = dict(os.environ)
+        if not env.get("XDG_RUNTIME_DIR"):
+            env["XDG_RUNTIME_DIR"] = "/run/user/%d" % os.getuid()
+        if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            hypr_dir = os.path.join(env["XDG_RUNTIME_DIR"], "hypr")
+            try:
+                sigs = sorted(os.listdir(hypr_dir))
+                if sigs:
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = sigs[0]
+            except OSError:
+                pass
+        if not env.get("OMARCHY_PATH") and os.path.isdir(
+                "/usr/share/omarchy"):
+            env["OMARCHY_PATH"] = "/usr/share/omarchy"
+        return env
+
+    def run(self, cmd, timeout=20):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=timeout, env=self.env)
+            return proc.returncode, proc.stdout or "", proc.stderr or ""
+        except Exception as exc:
+            return 1, "", str(exc)
+
+    def shell(self, target, method, *args):
+        rc, out, _ = self.run(["omarchy-shell", target, method,
+                               *[str(a) for a in args]])
+        return out.strip()
+
+    def shell_json(self, target, method, *args):
+        rc, out, _ = self.run(["omarchy-shell", target, method,
+                               *[str(a) for a in args]])
+        return extract_json(out)
+
+    def hypr_json(self, what):
+        rc, out, _ = self.run(["hyprctl", what, "-j"])
+        return extract_json(out)
+
+    def dispatch(self, *args):
+        rc, out, _ = self.run(["hyprctl", "dispatch",
+                               *[str(a) for a in args]])
+        return out.strip()
+
+    def launch_detached(self, cmd):
+        try:
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=self.env,
+                             start_new_session=True)
+            return True
+        except Exception:
+            return False
+
+
+# ----------------------------------------------------------------
+# snapshots: pure functions over the box's answers.
+
+def parse_station(raw):
+    """station status JSON -> current station number or None."""
+    if isinstance(raw, dict):
+        station = raw.get("station")
+        if isinstance(station, int):
+            return station
+    return None
+
+
+def parse_enabled(raw):
+    """listPlugins JSON -> {plugin id: enabled bool}."""
+    enabled = {}
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict) and entry.get("id"):
+                enabled[entry["id"]] = bool(entry.get("enabled"))
+    return enabled
+
+
+def snapshot_from(clients, monitors, station, enabled, desk):
+    clients = clients or []
+    ando = {"present": False, "workspace": None, "monitor": None,
+            "address": None, "title": ""}
+    for client in clients:
+        if client.get("class") == desk["ando"]["class"]:
+            ws = (client.get("workspace") or {}).get("id")
+            ando = {"present": True, "workspace": ws,
+                    "monitor": client.get("monitor"),
+                    "address": client.get("address"),
+                    "title": client.get("title") or ""}
+            break
+    panels = {}
+    for panel in desk["panels"]:
+        hit = {"up": False, "workspace": None, "address": None}
+        for client in clients:
+            if (client.get("class") == "org.quickshell"
+                    and (client.get("title") or "") == panel["title"]):
+                hit = {"up": True,
+                       "workspace": (client.get("workspace")
+                                     or {}).get("id"),
+                       "address": client.get("address")}
+                break
+        panels[panel["id"]] = hit
+    return {"station": station, "ando": ando, "panels": panels,
+            "monitors": monitors or [],
+            "enabled": {p["id"]: enabled.get(p["id"])
+                        for p in desk["panels"]}}
+
+
+def target_workspace(snap, desk):
+    """The desk workspace: the active workspace, in the desk
+    station's row, of the monitor the Ando module belongs on.
+    Preference: the desk's named monitor; then the monitor the
+    Ando window already sits on; then the last monitor."""
+    monitors = snap.get("monitors") or []
+    if not monitors:
+        return None, "no monitors readable"
+    for mon in monitors:
+        if mon.get("name") == desk["ando"]["monitor_name"]:
+            return (mon.get("activeWorkspace") or {}).get("id"), \
+                "monitor %s" % mon.get("name")
+    if snap["ando"].get("monitor") is not None:
+        for mon in monitors:
+            if mon.get("id") == snap["ando"]["monitor"]:
+                return (mon.get("activeWorkspace") or {}).get("id"), \
+                    "ando window's monitor %s" % mon.get("name")
+    mon = monitors[-1]
+    return (mon.get("activeWorkspace") or {}).get("id"), \
+        "fallback monitor %s" % mon.get("name")
+
+
+# ----------------------------------------------------------------
+# planning: pure functions from snapshots to action lists. The
+# executor applies them in order, re-snapshotting between
+# stages, so every act is taken on live state.
+
+def plan_up_stage1(pre, desk):
+    acts = []
+    if pre["station"] != desk["station"]:
+        acts.append({"act": "switch-station", "to": desk["station"]})
+    if not pre["ando"]["present"]:
+        acts.append({"act": "launch-ando"})
+    return acts
+
+
+def plan_place_ando(mid, desk, target_ws):
+    acts = []
+    if mid["ando"]["present"] and target_ws is not None \
+            and mid["ando"]["workspace"] != target_ws:
+        acts.append({"act": "move-ando", "to": target_ws,
+                     "address": mid["ando"]["address"]})
+    if target_ws is not None:
+        acts.append({"act": "focus-workspace", "workspace": target_ws})
+    return acts
+
+
+def plan_up_panels(mid, desk, target_ws):
+    acts = []
+    for panel in desk["panels"]:
+        state = mid["panels"][panel["id"]]
+        if mid["enabled"].get(panel["id"]) is False \
+                and panel.get("enable_if_disabled"):
+            acts.append({"act": "enable-plugin", "id": panel["id"]})
+        if state["up"] and target_ws is not None \
+                and state["workspace"] != target_ws:
+            acts.append({"act": "move-panel", "id": panel["id"],
+                         "to": target_ws,
+                         "address": state["address"]})
+        elif not state["up"]:
+            acts.append({"act": "summon-panel", "id": panel["id"]})
+    return acts
+
+
+def plan_down(pre, desk, saved):
+    acts = []
+    for panel in desk["panels"]:
+        if pre["panels"][panel["id"]]["up"]:
+            acts.append({"act": "hide-panel", "id": panel["id"]})
+    saved = saved or {}
+    if saved.get("ando_moved") and pre["ando"]["present"] \
+            and saved.get("ando_prior_workspace") is not None \
+            and pre["ando"]["workspace"] \
+            != saved["ando_prior_workspace"]:
+        acts.append({"act": "move-ando",
+                     "to": saved["ando_prior_workspace"],
+                     "address": pre["ando"]["address"]})
+    if pre["station"] == desk["station"] \
+            and saved.get("prior_station") is not None \
+            and saved["prior_station"] != desk["station"]:
+        acts.append({"act": "switch-station",
+                     "to": saved["prior_station"]})
+    return acts
+
+
+# ----------------------------------------------------------------
+# the standup statement (SOM-DOC-11143 section 3 shape, section
+# 4 verdict math, nothing else).
+
+def verdict(prior, current):
+    if prior is None:
+        return "unknown"
+    if current is None:
+        return "lost"
+    return "restored" if prior == current else "changed"
+
+
+def _panel_value(snap, panel_id):
+    state = snap["panels"].get(panel_id) or {}
+    if state.get("up"):
+        return "up@ws%s" % state.get("workspace")
+    return "down"
+
+
+def elements_of(snap, desk):
+    elements = {
+        "station": snap.get("station"),
+        "ando_window": "present" if snap["ando"]["present"]
+                       else "absent",
+        "ando_workspace": snap["ando"].get("workspace"),
+    }
+    for panel in desk["panels"]:
+        key = panel["id"].split(".")[-1] + "_panel"
+        elements[key] = _panel_value(snap, panel["id"])
+    hexapex = [p for p in desk["panels"]
+               if p["id"].endswith("hexapex")]
+    if hexapex:
+        elements["hexapex_enabled"] = snap["enabled"].get(
+            hexapex[0]["id"])
+    return elements
+
+
+def compose_standup(desk_name, desk, trigger, prior_elements,
+                    post_elements, actions):
+    checks = []
+    unknowns = []
+    for key in prior_elements:
+        v = verdict(prior_elements.get(key),
+                    post_elements.get(key))
+        checks.append({"element": key,
+                       "prior": prior_elements.get(key),
+                       "current": post_elements.get(key),
+                       "verdict": v})
+        if v == "unknown":
+            unknowns.append(key)
+    statement = {
+        "schema": "somacomarchy.standup/1",
+        "plugin": "somacomarchy.rex",
+        "version": plugin_version(),
+        "fired_at": now_iso(),
+        "trigger": trigger,
+        "desk": desk_name,
+        "prior_state": prior_elements,
+        "post_state": post_elements,
+        "checks": checks,
+        "unknowns": unknowns,
+        "actions": actions,
+        "mem_record": None,
+    }
+    statement["summary"] = summary_line(statement)
+    return statement
+
+
+def summary_line(statement):
+    """The one-line rendering, capped at 160 chars (SOM-DOC-
+    11143 section 3): counts first, the changed elements named
+    while room lasts."""
+    checks = statement["checks"]
+    changed = [c["element"] for c in checks
+               if c["verdict"] == "changed"]
+    lost = [c["element"] for c in checks if c["verdict"] == "lost"]
+    up_count = sum(1 for c in checks
+                   if c["element"].endswith("_panel")
+                   and str(c["current"]).startswith("up"))
+    panel_count = sum(1 for c in checks
+                      if c["element"].endswith("_panel"))
+    base = ("standup rex-desk %s · %s · station %s · panels %d/%d up"
+            % (statement["desk"], statement["trigger"],
+               statement["post_state"].get("station"),
+               up_count, panel_count))
+    detail = ""
+    if changed:
+        detail = " · changed: " + ",".join(changed)
+    if lost:
+        detail += " · lost: " + ",".join(lost)
+    tail = " · unknowns: %s" % (
+        ",".join(statement["unknowns"])
+        if statement["unknowns"] else "none")
+    line = base + detail + tail
+    if len(line) > 160:
+        line = base + tail
+    return line[:160]
+
+
+# ----------------------------------------------------------------
+# mem landing: the fleet standard's carriage, through mem's own
+# verbs, best-effort (mirrors bin/rex-probe's standup landing).
+
+def _mem_bin(name):
+    override = os.environ.get(
+        "REX_" + name.upper().replace("-", "_"))
+    if override:
+        return override
+    plugins_root = os.path.dirname(os.path.dirname(HERE))
+    return os.path.join(plugins_root, "somacomarchy.imbuuid-mem",
+                        "bin", name)
+
+
+def write_standup_to_mem(statement):
+    add = _mem_bin("mem-add")
+    if not (add and os.path.isfile(add) and os.access(add, os.X_OK)):
+        return {"written": False, "id": None,
+                "error": ("imbuuid-mem is not installed on this "
+                          "box (no mem-add verb found); the "
+                          "statement stands in the desk record "
+                          "and the probe")}
+    body = {k: v for k, v in statement.items()
+            if k not in ("mem_record", "mem_error")}
+
+    def attempt():
+        proc = subprocess.run(
+            [add, "--kind", STANDUP_KIND, "--source",
+             STANDUP_SOURCE, "--summary", statement["summary"],
+             "--body", json.dumps(body)],
+            capture_output=True, text=True, timeout=15)
+        out = (proc.stdout or "").strip()
+        try:
+            data = json.loads(out) if out else {}
+        except ValueError:
+            data = {}
+        if proc.returncode == 0 and data.get("id"):
+            return data["id"], None
+        return None, (data.get("error")
+                      or (proc.stderr or "mem-add failed").strip())
+
+    try:
+        record_id, error = attempt()
+        if error and "kind" in error.lower():
+            kind = _mem_bin("mem-kind")
+            subprocess.run([kind, "add", STANDUP_KIND,
+                            STANDUP_KIND_DESC],
+                           capture_output=True, text=True, timeout=15)
+            record_id, error = attempt()
+    except Exception as exc:
+        return {"written": False, "id": None, "error": str(exc)}
+    if record_id:
+        return {"written": True, "id": record_id, "error": None}
+    return {"written": False, "id": None, "error": error}
+
+
+def fire_standup(desk_name, statement):
+    """Persist the statement (latest + append-only log) and
+    land it in mem; the mem outcome rides the statement."""
+    mem = write_standup_to_mem(statement)
+    statement["mem_record"] = mem.get("id")
+    if not mem.get("written"):
+        statement["mem_error"] = mem.get("error")
+    base = os.path.join(desk_dir(), desk_name)
+    save_json_file(base + "-standup.json", statement)
+    with open(base + "-standup-log.jsonl", "a") as fh:
+        fh.write(json.dumps(statement) + "\n")
+    return statement
+
+
+# ----------------------------------------------------------------
+# the orchestrator
+
+class Desk:
+    def __init__(self, transport, name, desk):
+        self.t = transport
+        self.name = name
+        self.desk = desk
+
+    # -- live reads
+    def snapshot(self):
+        station = parse_station(
+            self.t.shell_json("yakumy.station", "status"))
+        enabled = parse_enabled(
+            self.t.shell_json("shell", "listPlugins"))
+        clients = self.t.hypr_json("clients")
+        monitors = self.t.hypr_json("monitors")
+        return snapshot_from(clients, monitors, station, enabled,
+                             self.desk)
+
+    def wait_for(self, predicate, timeout=15.0, interval=0.5):
+        deadline = time.monotonic() + timeout
+        snap = self.snapshot()
+        while not predicate(snap) and time.monotonic() < deadline:
+            time.sleep(interval)
+            snap = self.snapshot()
+        return snap
+
+    # -- action application; each returns an outcome record
+    def apply(self, act):
+        kind = act["act"]
+        t = self.t
+        if kind == "switch-station":
+            t.shell("yakumy.station", "switchStation", act["to"])
+            snap = self.wait_for(
+                lambda s: s["station"] == act["to"])
+            return {**act, "ok": snap["station"] == act["to"]}
+        if kind == "launch-ando":
+            ok = t.launch_detached(self.desk["ando"]["launch"])
+            snap = self.wait_for(
+                lambda s: s["ando"]["present"], timeout=30.0)
+            return {**act, "ok": bool(ok and snap["ando"]["present"])}
+        if kind == "move-ando":
+            t.dispatch("movetoworkspacesilent",
+                       "%s,address:%s" % (act["to"], act["address"]))
+            snap = self.wait_for(
+                lambda s: s["ando"]["workspace"] == act["to"])
+            return {**act,
+                    "ok": snap["ando"]["workspace"] == act["to"]}
+        if kind == "focus-workspace":
+            t.dispatch("workspace", act["workspace"])
+            return {**act, "ok": True}
+        if kind == "enable-plugin":
+            out = t.shell("shell", "setPluginEnabled",
+                          act["id"], "true")
+            snap = self.wait_for(
+                lambda s: s["enabled"].get(act["id"]) is True)
+            return {**act,
+                    "ok": snap["enabled"].get(act["id"]) is True,
+                    "reply": out}
+        if kind == "summon-panel":
+            out = t.shell("shell", "summon", act["id"])
+            snap = self.wait_for(
+                lambda s: s["panels"][act["id"]]["up"])
+            return {**act, "ok": snap["panels"][act["id"]]["up"],
+                    "reply": out}
+        if kind == "move-panel":
+            t.dispatch("movetoworkspacesilent",
+                       "%s,address:%s" % (act["to"], act["address"]))
+            snap = self.wait_for(
+                lambda s: s["panels"][act["id"]]["workspace"]
+                == act["to"])
+            return {**act,
+                    "ok": snap["panels"][act["id"]]["workspace"]
+                    == act["to"]}
+        if kind == "hide-panel":
+            t.shell("shell", "toggle", act["id"])
+            snap = self.wait_for(
+                lambda s: not s["panels"][act["id"]]["up"])
+            return {**act,
+                    "ok": not snap["panels"][act["id"]]["up"]}
+        return {**act, "ok": False, "error": "unknown act"}
+
+    def apply_all(self, acts):
+        return [self.apply(act) for act in acts]
+
+    # -- saved desk state
+    def state_path(self):
+        return os.path.join(desk_dir(), self.name + ".json")
+
+    def load_state(self):
+        return load_json_file(self.state_path())
+
+    # -- verbs
+    def up(self):
+        pre = self.snapshot()
+        prior_elements = elements_of(pre, self.desk)
+        saved_before = self.load_state() or {}
+        actions = []
+        actions += self.apply_all(plan_up_stage1(pre, self.desk))
+        mid = self.snapshot()
+        target_ws, target_how = target_workspace(mid, self.desk)
+        actions += self.apply_all(
+            plan_place_ando(mid, self.desk, target_ws))
+        mid = self.snapshot()
+        actions += self.apply_all(
+            plan_up_panels(mid, self.desk, target_ws))
+        post = self.snapshot()
+        moved = bool(pre["ando"]["present"]
+                     and pre["ando"]["workspace"] is not None
+                     and target_ws is not None
+                     and pre["ando"]["workspace"] != target_ws)
+        state = {
+            "desk": self.name,
+            "up": True,
+            "raised_at": now_iso(),
+            "station": self.desk["station"],
+            "desk_workspace": target_ws,
+            "desk_workspace_how": target_how,
+            "prior_station": (saved_before.get("prior_station")
+                              if saved_before.get("up")
+                              else pre["station"]),
+            "ando_prior_workspace": (
+                saved_before.get("ando_prior_workspace")
+                if saved_before.get("up") and saved_before.get(
+                    "ando_moved")
+                else pre["ando"]["workspace"]),
+            "ando_moved": bool(saved_before.get("ando_moved")
+                               or moved),
+            "panels_raised": [p["id"] for p in self.desk["panels"]
+                              if post["panels"][p["id"]]["up"]],
+        }
+        save_json_file(self.state_path(), state)
+        statement = fire_standup(self.name, compose_standup(
+            self.name, self.desk, "desk-up", prior_elements,
+            elements_of(post, self.desk), actions))
+        ok = (post["station"] == self.desk["station"]
+              and post["ando"]["present"]
+              and post["ando"]["workspace"] == target_ws
+              and all(post["panels"][p["id"]]["up"]
+                      and post["panels"][p["id"]]["workspace"]
+                      == target_ws
+                      for p in self.desk["panels"]))
+        return {"ok": ok, "desk": self.name, "verb": "up",
+                "actions": actions, "state": state,
+                "standup": statement,
+                "snapshot": _probe_snapshot(post, self.desk)}
+
+    def down(self):
+        pre = self.snapshot()
+        prior_elements = elements_of(pre, self.desk)
+        saved = self.load_state() or {}
+        actions = self.apply_all(plan_down(pre, self.desk, saved))
+        post = self.snapshot()
+        state = {"desk": self.name, "up": False,
+                 "dismissed_at": now_iso(),
+                 "station": self.desk["station"],
+                 "prior_station": saved.get("prior_station"),
+                 "ando_prior_workspace":
+                     saved.get("ando_prior_workspace"),
+                 "ando_moved": False, "panels_raised": []}
+        save_json_file(self.state_path(), state)
+        statement = fire_standup(self.name, compose_standup(
+            self.name, self.desk, "desk-down", prior_elements,
+            elements_of(post, self.desk), actions))
+        ok = not any(post["panels"][p["id"]]["up"]
+                     for p in self.desk["panels"])
+        return {"ok": ok, "desk": self.name, "verb": "down",
+                "actions": actions, "state": state,
+                "standup": statement,
+                "snapshot": _probe_snapshot(post, self.desk)}
+
+    def probe(self):
+        snap = self.snapshot()
+        saved = self.load_state() or {}
+        desk_ws = saved.get("desk_workspace")
+        if desk_ws is None \
+                and snap["station"] == self.desk["station"]:
+            desk_ws, _ = target_workspace(snap, self.desk)
+        snap["desk_workspace"] = desk_ws
+        statement = load_json_file(os.path.join(
+            desk_dir(), self.name + "-standup.json"))
+        return {"ok": True, "desk": self.name, "verb": "probe",
+                "plugin": "somacomarchy.rex",
+                "version": plugin_version(),
+                "station": {
+                    "current": snap["station"],
+                    "desk_station": self.desk["station"],
+                    "on_desk_station":
+                        snap["station"] == self.desk["station"]},
+                "modules": _probe_modules(snap, self.desk),
+                "desk_state": self.load_state(),
+                "standup": statement,
+                "seams": [
+                    "ando client content is not probed by this "
+                    "verb (window presence and title only); the "
+                    "client's data path after sign-in is a "
+                    "separate crew's seam (2026-12-08)"]}
+
+
+def _probe_snapshot(snap, desk):
+    target_ws, _ = target_workspace(snap, desk)
+    return {"station": snap["station"],
+            "desk_workspace": target_ws,
+            "modules": _probe_modules(snap, desk,
+                                      desk_ws=target_ws)}
+
+
+def _probe_modules(snap, desk, desk_ws=None):
+    if desk_ws is None:
+        desk_ws = snap.get("desk_workspace")
+    modules = [{
+        "module": "ando", "kind": "webapp-window",
+        "up": snap["ando"]["present"],
+        "workspace": snap["ando"]["workspace"],
+        "on_desk": bool(snap["ando"]["present"]
+                        and desk_ws is not None
+                        and snap["ando"]["workspace"] == desk_ws),
+        "title": snap["ando"]["title"],
+    }]
+    for panel in desk["panels"]:
+        state = snap["panels"][panel["id"]]
+        modules.append({
+            "module": panel["id"], "kind": "panel",
+            "up": state["up"], "workspace": state["workspace"],
+            "on_desk": bool(state["up"] and desk_ws is not None
+                            and state["workspace"] == desk_ws),
+            "enabled": snap["enabled"].get(panel["id"]),
+        })
+    return modules
+
+
+USAGE = ("usage: rex-desk [up|down|probe] [desk]  "
+         "(desks: %s; default verb probe, default desk ando)"
+         % ", ".join(sorted(DESKS)))
+
+
+def main(argv):
+    verb = "probe"
+    name = "ando"
+    args = [a for a in argv[1:]]
+    if args and args[0] in ("up", "down", "probe"):
+        verb = args.pop(0)
+    if args:
+        name = args.pop(0)
+    if args or name not in DESKS:
+        print(USAGE, file=sys.stderr)
+        return 2
+    desk = Desk(RealTransport(), name, DESKS[name])
+    result = getattr(desk, verb)()
+    print(json.dumps(result, indent=1, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
