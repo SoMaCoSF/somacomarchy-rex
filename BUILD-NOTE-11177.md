@@ -85,9 +85,16 @@ Scratch seat `exercise-seat`, stand-in bin dir, `facetime=on`:
 - `python3 -m unittest discover -s tests`: **72/72 OK** (bridge + stream + walkie + blip + desk + QML gate).
 - `cargo test` in `walkie/`: **4/4 OK** (the Rust core is untouched by this stamp).
 
-## 7. Box lane
+## 7. Box lane — run 2026-12-08 (repos route)
 
-See the addendum appended after first ship: transfer is repos-only (founder law) — commit + push, the box pulls its own checkout, installs the delta sha-verified, and the stand-in exercise re-runs on box bytes under a scratch state dir (the real `omen-02` seat's receipts and stream are not polluted with stand-in traffic).
+Transfer was repos-only (founder law): commits `05a5e41` (the lane) and `2efe186` (repair, below) pushed to `SoMaCoSF/somacomarchy-rex` main; OMEN-02 pulled its own checkout at `~/build/walkie-11170/omarchy-plugin/somacomarchy-rex` (HEAD verified `2efe186`) and installed the delta itself. SSH leg: the founder-pinned host key, fingerprint re-verified this run (`SHA256:zYaAX0URlJVGvQI/uGmje+BkeDjNZN+YEx9oUmJ0xCQ`).
+
+- **Snapshot before install:** `~/.local/state/omarchy/rex/backups/20261208-132040/plugin` (the 0.6.1 install).
+- **Delta (8 files):** `bin/rex-walkie`, `bin/walkie_blip.py`, `manifest.json`, `tests/test_bridge.py`, `tests/test_walkie_blip.py`, `tests/blip-standin/{imsg-facetime,imsg-send,chromium}` — sha256 verify fail=0 against the checkout.
+- **Defect found by the box lane, repaired:** the first pull carried manifest version **0.6.1**, not 0.7.0. The bump's description sentence and test pins had landed in `05a5e41`, but the version field itself had been clobbered back to 0.6.1 by a parallel crew's manifest write sharing this worktree before the commit was staged — and the suite could not see it, because its version assertions read test fixtures, not the shipped manifest. Repair: the single field re-applied on final bytes (backup `manifest.json.bk-11177b`), `tests.test_bridge` re-run green, commit `2efe186` pushed, box re-pulled and re-installed the manifest (sha ok). Installed manifest now reads **0.7.0**.
+- **Update check:** `rex-update-check` reports state `ahead`, current 0.7.0 — the check's upstream view reads older than the installed bytes; installed bytes are sha-identical to repo HEAD, which is the fact this lane stands on. `rex-plugin-update` was not used (it schedules a shell restart, outside the standup fence — the 11170 precedent).
+- **Box suite on installed bytes:** `python3 -m unittest discover -s tests` in the install dir — **73 tests, OK (1 skipped, box environment)**.
+- **Box exercise (stand-in, scratch state):** a scratch seat `box-exercise` was init'd through the real box `walkie-core` (pin `69a59d6c…`), configured against a box-local copy of the stand-in, and `bridge invite --to +15551234567 --service iMessage` ran the full ladder — `creating, sending, opening, hosting, joined, approved, ending, left, ended` — summary `{ok: true, bridge: box-exercise-blip-1796761316-e9d1d7, approved: 1, duration_s: 1.5, ended_by: "leave"}`, exit 0. Receipts on the box mirror the VM set (configure / invite / approved / close, hashes only; invite `url_sha256 fe7f8c3f6849f5ce`). The real `omen-02` seat's receipts and stream were not touched — the exercise ran entirely under the scratch state dir. Witness-keepalive untouched; no serves restarted.
 
 ## 8. Sequencing note
 
