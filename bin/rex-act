@@ -4,6 +4,7 @@
 # (v0.2.0 spawn verbs: SOM-DOC-11119)
 # (v0.3.0 Settings-seat config verbs: SOM-DOC-11122)
 # (v0.4.0 resume verb: SOM-DOC-11140)
+# (v0.4.1 receipts logging + log verbs: SOM-DOC-11142)
 #
 # Every panel action runs through this script, over the probe's
 # transport: bin/rex-bridge (the server's own socket protocol)
@@ -71,6 +72,23 @@
 #       -> {ok, config}   (server.status + server.whoami, shaped
 #          by the probe's shape_config — the Settings seat's read
 #          model, for validators and the seat's own checks)
+#   rex-act server-log [n]
+#       -> {ok, source, lines, count}   (v0.4.1: a bounded tail
+#          of the Rex server's own log, newest last, every line
+#          masked by the probe's mask_text before it leaves)
+#   rex-act receipts [n]
+#       -> {ok, source, entries, count}   (v0.4.1: the tail of
+#          the plugin's own receipts log — see below)
+#
+# RECEIPTS (v0.4.1, SOM-DOC-11142): every invocation of this
+# script appends one entry to the plugin's receipts log
+# (kind "act": verb, read/write class, outcome, and a structural
+# detail — ids, counts, option keys; terminal input is a byte
+# count, never text; free strings pass through mask_text). A
+# successful ts-enable / ts-disable also records the deliberate
+# act in the guard state the restart guard reads. Logging never
+# breaks a verb: it rides out() under a guard, after the reply
+# is already shaped.
 #
 # CONFIG verbs (v0.3.0, the Settings seat). These change the
 # server's connection configuration, so the panel arms every one
@@ -132,8 +150,95 @@ _spec.loader.exec_module(_probe)
 rex_call = _probe.rex_call
 block_method = _probe.block_method
 
+# The invocation being answered, for the receipts log: set by
+# main() before dispatch; out() writes the entry.
+_CURRENT = {"verb": None, "args": []}
+
+READ_VERBS = frozenset({
+    "server", "sessions", "board", "screen", "procs", "status",
+    "resume", "creators", "describe-block", "list-dir",
+    "tunnel-info", "block-state", "server-config", "server-log",
+    "receipts"})
+
+
+def receipt_detail(verb, args):
+    """The receipts detail for one verb: structural fields only.
+    Terminal input is a byte count; spawn options reduce to
+    their keys; labels and other free strings pass through the
+    probe's mask_text."""
+    mask = _probe.mask_text
+    if verb == "write" and len(args) == 3:
+        return {"session_id": args[0], "block_id": args[1],
+                "bytes": len(args[2].encode("utf-8", "replace"))}
+    if verb == "ts-enable":
+        detail = {"allow_tailnet_members":
+                  (str(args[0]).lower() == "true") if args else None}
+        if len(args) >= 2 and args[1]:
+            detail["hostname"] = mask(args[1])
+        return detail
+    if verb in ("screen", "procs", "status", "resume",
+                "describe-block", "tunnel-info", "block-state",
+                "close-block", "data-ticket") and len(args) >= 2:
+        return {"session_id": args[0], "block_id": args[1]}
+    if verb in ("destroy-session", "new-window") and args:
+        return {"session_id": args[0]}
+    if verb == "create-session":
+        return {"label": mask(args[0]) if args else ""}
+    if verb in ("spawn-block", "spawn-window", "spawn-split") \
+            and len(args) >= 2:
+        detail = {"session_id": args[0], "flavor": args[1]}
+        try:
+            label, options = spawn_tail(args[2:])
+            detail["label"] = mask(label)
+            detail["option_keys"] = (sorted(options.keys())
+                                     if isinstance(options, dict)
+                                     else [])
+        except Exception:
+            detail["option_keys"] = []
+        return detail
+    if verb == "place-block" and len(args) == 3:
+        return {"session_id": args[0], "block_id": args[1],
+                "anchor_block_id": args[2]}
+    if verb == "block-method" and len(args) >= 3:
+        detail = {"session_id": args[0], "block_id": args[1],
+                  "method": args[2]}
+        if len(args) >= 4:
+            try:
+                parsed = json.loads(args[3])
+                detail["arg_keys"] = (sorted(parsed.keys())
+                                      if isinstance(parsed, dict)
+                                      else [])
+            except Exception:
+                detail["arg_keys"] = []
+        return detail
+    if verb == "list-dir" and len(args) >= 2:
+        return {"session_id": args[0], "block_id": args[1],
+                "path": mask(args[2]) if len(args) >= 3 else None}
+    return {"argc": len(args)}
+
+
+def _log_invocation(obj):
+    verb = _CURRENT["verb"]
+    if not verb:
+        return
+    try:
+        _probe.log_receipt("act", {
+            "verb": verb,
+            "op": "read" if verb in READ_VERBS else "write",
+            "ok": bool(obj.get("ok")),
+            "error": (None if obj.get("ok")
+                      else _probe.mask_text(obj.get("error"))),
+            "detail": receipt_detail(verb, _CURRENT["args"])})
+        if obj.get("ok") and verb in ("ts-enable", "ts-disable"):
+            _probe.note_ts_act(
+                "enable" if verb == "ts-enable" else "disable",
+                "panel")
+    except Exception:
+        pass
+
 
 def out(obj, code=0):
+    _log_invocation(obj)
     print(json.dumps(obj))
     return code
 
@@ -171,6 +276,8 @@ def main(argv):
                     "error": "usage: rex-act <verb> [args...]"}, 2)
     verb = argv[1]
     args = argv[2:]
+    _CURRENT["verb"] = verb
+    _CURRENT["args"] = args
     try:
         if verb == "server":
             return out({"ok": True,
@@ -319,6 +426,26 @@ def main(argv):
             whoami = rex_call("server.whoami")
             return out({"ok": True, "config": _probe.shape_config(
                 status, whoami)})
+        if verb == "server-log":
+            limit = 200
+            if args:
+                try:
+                    limit = max(1, min(1000, int(args[0])))
+                except ValueError:
+                    limit = 200
+            path, lines = _probe.read_server_log(limit)
+            return out({"ok": True, "source": path,
+                        "lines": lines, "count": len(lines)})
+        if verb == "receipts":
+            limit = 200
+            if args:
+                try:
+                    limit = max(1, min(1000, int(args[0])))
+                except ValueError:
+                    limit = 200
+            entries, path = _probe.read_receipts(limit)
+            return out({"ok": True, "source": path,
+                        "entries": entries, "count": len(entries)})
         if verb == "ts-enable" and len(args) >= 1:
             payload = {"allow_tailnet_members":
                        str(args[0]).lower() == "true"}

@@ -87,7 +87,20 @@ Suites:
   plus the protocol against an in-process fake socket server
   (attach gate, event skipping, error mapping, and the v0.4.0
   resume read: attach-first ordering plus the redaction shaping
-  graded against the secret-bearing fixture).
+  graded against the secret-bearing fixture). The v0.4.1
+  additions grade the watch against a mutable fake (FAKE_REX_DYN:
+  instance identity + Tailscale leg in a state file the fake's
+  enable/disable verbs move): the restart guard's three named
+  outcomes (restored / held-deliberate / not-needed), the
+  deliberate-act record rex-act writes, the receipts log's
+  structural detail and its redaction of terminal input, the
+  server-log tail's masking against the secret-bearing fixture,
+  resume-verdict receipts firing on change only, and the
+  standup's mem write through fake mem-add/mem-kind verbs
+  (kind registration, body shape, the record id landing back in
+  the statement). Tests pin REX_MEM_ADD/REX_MEM_KIND at
+  nonexistent paths by default, so no test can write to a real
+  mem install.
 - `tests/test_rex_qml_gate.py` — the fleet QML load gate: loads
   Panel.qml, Service.qml, and Content.qml under the fleet qml-rig
   and fails on any surface error or invalid property assignment.
@@ -96,10 +109,11 @@ Suites:
 ## Conformance notes
 
 - Panel seats shipped: v0.1.0's four (Server, Sessions, Terminal,
-  Status) plus v0.2.0's Blocks seat (spawn + inspect). The
-  standard's State and Docs seats (SOM-DOC-11033 Part 2a /
-  Part 4) are the next conformance step; the Server seat carries
-  the state readouts.
+  Status), v0.2.0's Blocks seat (spawn + inspect), v0.3.0's
+  Settings seat (connection config), and v0.4.1's Logs seat
+  (standup, receipts, server log). The standard's State and
+  Docs seats (SOM-DOC-11033 Part 2a / Part 4) are the next
+  conformance step; the Server seat carries the state readouts.
 - The container content (`Content.qml`, SOM-DOC-11056) ships
   read-only: server state and the status board, gloss-first.
 - Destructive capability is declared by construction: the maroon

@@ -170,6 +170,49 @@ if os.environ.get("FAKE_REX_TS") == "needs_login":
             {"endpoint": "login-server:///run/rex-login.sock",
              "transport": "unix", "admission": "login_server"}]}
 
+# FAKE_REX_DYN=<path>: a mutable status file for the restart
+# tests (SOM-DOC-11142). server.status is built from it, and the
+# tailscale enable/disable verbs mutate it — the leg actually
+# moves, like the real server's.
+_dyncfg = os.environ.get("FAKE_REX_DYN")
+if _dyncfg:
+    try:
+        with open(_dyncfg) as fh:
+            _dyn = json.load(fh)
+    except Exception:
+        _dyn = {}
+    if method == "server.status":
+        _ts = _dyn.get("tailscale_state", "disabled")
+        print(json.dumps({
+            "pid": _dyn.get("pid", 4242),
+            "instance_id": _dyn.get("instance_id"),
+            "host_id": "910f2f22-c870-4ce2-a8b6-cfbeb4c89050",
+            "started_at": "2026-12-07T00:00:00Z",
+            "exit_empty": True, "session_count": 1,
+            "api_revision": 31,
+            "tailscale": {"state": _ts,
+                          "allow_tailnet_members": True,
+                          "https": {"state": "available"
+                                    if _ts == "running"
+                                    else "pending"}},
+            "pairing": {"state": "off"},
+            "config": {"generation": 1, "hash": ""},
+            "listeners": [{"endpoint": "unix:///run/rex.sock",
+                           "transport": "unix",
+                           "admission": "peer_credentials",
+                           "primary": True}]}))
+        sys.exit(0)
+    if method in ("server.tailscale.enable",
+                  "server.tailscale.disable"):
+        _dyn["tailscale_state"] = (
+            "running" if method.endswith("enable") else "disabled")
+        with open(_dyncfg, "w") as fh:
+            json.dump(_dyn, fh)
+        print(json.dumps({"tailscale": {
+            "state": _dyn["tailscale_state"],
+            "allow_tailnet_members": True}}))
+        sys.exit(0)
+
 if method == "server.tailscale.enable":
     # Echo the member flag the caller sent, like the real server
     # applies it.
@@ -270,6 +313,14 @@ class BridgeCase(unittest.TestCase):
                                               "no-server.sock")
         self.env["REX_NO_AUTOSTART"] = "1"
         self.env.pop("REX_TRANSPORT", None)
+        # The standup's mem write must never reach a real
+        # imbuuid-mem install from a test (the probe finds mem as
+        # a sibling of this repo): point both verbs at paths that
+        # do not exist unless a test installs its fakes.
+        self.env["REX_MEM_ADD"] = os.path.join(self.tmp.name,
+                                               "no-mem-add")
+        self.env["REX_MEM_KIND"] = os.path.join(self.tmp.name,
+                                                "no-mem-kind")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -636,7 +687,7 @@ class TestUpdateCheck(BridgeCase):
         data = json.loads(proc.stdout)
         self.assertEqual(data["state"], "available")
         self.assertEqual(data["components"][0]["current"]["version"],
-                         "0.4.0")
+                         "0.4.1")
 
 
 class TestActSpawn(BridgeCase):
@@ -1178,6 +1229,277 @@ class TestBridgeSocket(BridgeCase):
         # Attach preceded the block.method call.
         self.assertEqual(self.server.methods(),
                          ["session.attach", "block.method"])
+
+
+# ---------------------------------------------------------------
+# v0.4.1 (SOM-DOC-11142): the watch — Tailscale restart guard,
+# receipts log, server-log masking, standup + mem write.
+
+FAKE_MEM_ADD = r'''#!/usr/bin/env python3
+import json, os, sys
+
+log = os.environ.get("FAKE_MEM_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(json.dumps(sys.argv[1:]) + "\n")
+marker = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                      "kind-registered")
+args = sys.argv[1:]
+kind = args[args.index("--kind") + 1] if "--kind" in args else ""
+if kind == "standup" and not os.path.exists(marker):
+    print(json.dumps({"error": "kind 'standup' is not registered"}))
+    sys.exit(1)
+print(json.dumps({"id": "mem-fake-1", "kind": kind}))
+'''
+
+FAKE_MEM_KIND = r'''#!/usr/bin/env python3
+import json, os, sys
+
+log = os.environ.get("FAKE_MEM_LOG")
+if log:
+    with open(log, "a") as fh:
+        fh.write(json.dumps(sys.argv[1:]) + "\n")
+if sys.argv[1:2] == ["add"]:
+    marker = os.path.join(os.path.dirname(
+        os.path.abspath(__file__)), "kind-registered")
+    with open(marker, "w") as fh:
+        fh.write(sys.argv[2])
+    print(json.dumps({"name": sys.argv[2]}))
+else:
+    print(json.dumps({"kinds": []}))
+'''
+
+
+class DynCase(BridgeCase):
+    """The fake server with a mutable identity + Tailscale leg
+    (FAKE_REX_DYN), so a test can restart it between probes."""
+
+    def setUp(self):
+        super().setUp()
+        self.dyn = os.path.join(self.tmp.name, "dyn.json")
+        self.set_dyn("inst-1", "running")
+        self.env["FAKE_REX_DYN"] = self.dyn
+
+    def set_dyn(self, instance, ts_state):
+        with open(self.dyn, "w") as fh:
+            json.dump({"instance_id": instance, "pid": 4242,
+                       "tailscale_state": ts_state}, fh)
+
+    def dyn_state(self):
+        with open(self.dyn) as fh:
+            return json.load(fh)["tailscale_state"]
+
+    def probe(self):
+        proc = self.run_bin("rex-probe")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def state_file(self, name):
+        path = os.path.join(self.env["XDG_STATE_HOME"],
+                            "omarchy", "rex", name)
+        if not os.path.isfile(path):
+            return None
+        with open(path) as fh:
+            return fh.read()
+
+    def receipts(self):
+        raw = self.state_file("receipts.jsonl") or ""
+        return [json.loads(ln) for ln in raw.splitlines()
+                if ln.strip()]
+
+    def kinds(self):
+        return [e["kind"] for e in self.receipts()]
+
+
+class TestTsGuard(DynCase):
+    def test_restores_leg_lost_in_restart(self):
+        first = self.probe()
+        self.assertIsNone(first["standup"])
+        self.assertIsNone(first["ts_guard"]["last_check"])
+        self.set_dyn("inst-2", "disabled")
+        out = self.probe()
+        self.assertEqual(out["ts_guard"]["last_check"]["outcome"],
+                         "restored")
+        self.assertEqual(self.dyn_state(), "running")
+        self.assertIn("server.tailscale.enable",
+                      self.methods_called())
+        standup = out["standup"]
+        self.assertIsNotNone(standup)
+        self.assertEqual(standup["schema"], 1)
+        self.assertEqual(standup["plugin"]["version"], "0.4.1")
+        self.assertEqual(standup["restart"]["from_instance"],
+                         "inst-1")
+        self.assertEqual(standup["restart"]["to_instance"],
+                         "inst-2")
+        self.assertEqual(standup["prior"]["tailscale_state"],
+                         "running")
+        self.assertEqual(standup["sessions_restored"], 1)
+        self.assertEqual(
+            standup["tailscale_check"]["outcome"], "restored")
+        self.assertEqual(
+            standup["tailscale_check"]["state_after"], "running")
+        # No mem in the test env: the statement says so, plainly.
+        self.assertFalse(standup["mem"]["written"])
+        self.assertIn("imbuuid-mem", standup["mem"]["error"])
+        for kind in ("restart", "ts-check", "standup", "mem"):
+            self.assertIn(kind, self.kinds())
+
+    def test_holds_deliberate_disable(self):
+        self.probe()
+        proc = self.run_bin("rex-act", "ts-disable")
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        guard = json.loads(self.state_file("guard-state.json"))
+        self.assertEqual(guard["last_act"]["verb"], "disable")
+        self.assertEqual(guard["last_act"]["via"], "panel")
+        before = len(self.methods_called())
+        self.set_dyn("inst-2", "disabled")
+        out = self.probe()
+        self.assertEqual(out["ts_guard"]["last_check"]["outcome"],
+                         "held-deliberate")
+        self.assertEqual(self.dyn_state(), "disabled")
+        new_calls = self.methods_called()[before:]
+        self.assertNotIn("server.tailscale.enable", new_calls)
+        self.assertEqual(
+            out["standup"]["tailscale_check"]["outcome"],
+            "held-deliberate")
+
+    def test_not_needed_when_leg_survives(self):
+        self.probe()
+        before = len(self.methods_called())
+        self.set_dyn("inst-2", "running")
+        out = self.probe()
+        self.assertEqual(out["ts_guard"]["last_check"]["outcome"],
+                         "not-needed")
+        self.assertNotIn("server.tailscale.enable",
+                         self.methods_called()[before:])
+
+    def test_no_restart_no_check(self):
+        self.probe()
+        out = self.probe()
+        self.assertIsNone(out["ts_guard"]["last_check"])
+        self.assertIsNone(out["standup"])
+        self.assertNotIn("restart", self.kinds())
+
+
+class TestReceipts(DynCase):
+    def test_act_receipts_are_structural_and_redacted(self):
+        secret = "sk-FAKESECRET1234567890abcd"
+        proc = self.run_bin("rex-act", "write", "session:fake-1",
+                            "block:fake-term",
+                            "echo " + secret + "\n")
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+        raw = self.state_file("receipts.jsonl")
+        self.assertNotIn(secret, raw)
+        self.assertNotIn("FAKESECRET", raw)
+        acts = [e for e in self.receipts() if e["kind"] == "act"]
+        write = [e for e in acts if e["verb"] == "write"]
+        self.assertEqual(len(write), 1)
+        self.assertEqual(write[0]["op"], "write")
+        self.assertTrue(write[0]["ok"])
+        self.assertEqual(write[0]["detail"]["bytes"],
+                         len(("echo " + secret + "\n").encode()))
+        self.assertNotIn("echo", json.dumps(write[0]["detail"]))
+
+    def test_receipts_verb_reads_the_log(self):
+        self.run_bin("rex-act", "ts-enable", "true")
+        proc = self.run_bin("rex-act", "receipts")
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        verbs = [e.get("verb") for e in data["entries"]
+                 if e["kind"] == "act"]
+        self.assertIn("ts-enable", verbs)
+
+    def test_resume_verdict_receipts_change_only(self):
+        self.probe()
+        verdicts = [e for e in self.receipts()
+                    if e["kind"] == "resume-verdict"]
+        self.assertEqual(len(verdicts), 1)
+        self.assertEqual(verdicts[0]["change"], "observed")
+        self.assertEqual(verdicts[0]["program"], "claude")
+        self.assertTrue(verdicts[0]["trusted"])
+        raw = self.state_file("receipts.jsonl")
+        self.assertNotIn("FAKESECRET", raw)
+        self.probe()
+        verdicts = [e for e in self.receipts()
+                    if e["kind"] == "resume-verdict"]
+        self.assertEqual(len(verdicts), 1)
+
+
+class TestServerLog(DynCase):
+    def test_server_log_tail_is_masked(self):
+        logpath = os.path.join(self.tmp.name, "server.log")
+        with open(logpath, "w") as fh:
+            fh.write("2026/12/07 10:00:00 INFO boot marker-line\n")
+            fh.write("run --api-key sk-FAKESECRET1234567890abcd"
+                     " --mode fast\n")
+            fh.write("env AWS_SECRET_ACCESS_KEY=FAKESECRETVALUE"
+                     " set\n")
+            fh.write("bare token FAKESECRET0987654321abcdwxyz"
+                     " seen\n")
+        proc = self.run_bin(
+            "rex-act", "server-log",
+            env_extra={"REX_SERVER_LOG": logpath})
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["source"], logpath)
+        joined = "\n".join(data["lines"])
+        self.assertIn("marker-line", joined)
+        self.assertNotIn("FAKESECRET", joined)
+        self.assertIn("•••", joined)
+        self.assertIn("AWS_SECRET_ACCESS_KEY=•••", joined)
+
+
+class TestStandupMem(DynCase):
+    def setUp(self):
+        super().setUp()
+        membin = os.path.join(self.tmp.name, "membin")
+        os.makedirs(membin)
+        for name, body in (("mem-add", FAKE_MEM_ADD),
+                           ("mem-kind", FAKE_MEM_KIND)):
+            path = os.path.join(membin, name)
+            with open(path, "w") as fh:
+                fh.write(body)
+            os.chmod(path, 0o755)
+        self.memlog = os.path.join(self.tmp.name, "mem.jsonl")
+        self.env["REX_MEM_ADD"] = os.path.join(membin, "mem-add")
+        self.env["REX_MEM_KIND"] = os.path.join(membin, "mem-kind")
+        self.env["FAKE_MEM_LOG"] = self.memlog
+
+    def mem_calls(self):
+        if not os.path.isfile(self.memlog):
+            return []
+        with open(self.memlog) as fh:
+            return [json.loads(ln) for ln in fh if ln.strip()]
+
+    def test_standup_written_via_mem_verbs(self):
+        self.probe()
+        self.set_dyn("inst-2", "disabled")
+        out = self.probe()
+        standup = out["standup"]
+        self.assertTrue(standup["mem"]["written"])
+        self.assertEqual(standup["mem"]["id"], "mem-fake-1")
+        calls = self.mem_calls()
+        # The kind was registered through mem's own verb, once,
+        # after the first add was refused for it.
+        kind_adds = [c for c in calls if c[:2] == ["add", "standup"]]
+        self.assertEqual(len(kind_adds), 1)
+        adds = [c for c in calls if "--kind" in c]
+        self.assertEqual(len(adds), 2)
+        final = adds[-1]
+        self.assertEqual(final[final.index("--kind") + 1],
+                         "standup")
+        self.assertEqual(final[final.index("--source") + 1],
+                         "somacomarchy.rex")
+        body = json.loads(final[final.index("--body") + 1])
+        self.assertEqual(body["schema"], 1)
+        self.assertEqual(body["tailscale_check"]["outcome"],
+                         "restored")
+        self.assertNotIn("mem", body)
+        mem_receipts = [e for e in self.receipts()
+                        if e["kind"] == "mem"]
+        self.assertEqual(len(mem_receipts), 1)
+        self.assertTrue(mem_receipts[0]["written"])
+        self.assertEqual(mem_receipts[0]["id"], "mem-fake-1")
 
 
 if __name__ == "__main__":

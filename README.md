@@ -7,7 +7,7 @@ Rex (Superlogical) is the multiplexer for all work: one background
 server owns every session, window, and terminal, and clients attach
 to it. This plugin is the Omarchy interface to that server — a bar
 widget that shows the server's state at a glance, and a panel with
-five seats:
+seven seats:
 
 - **Server** — the server's version, API revision, process,
   listeners, Tailscale and pairing state, and who this machine is
@@ -32,6 +32,16 @@ five seats:
   reported program status in one list, blocked first, because a
   program waiting for the person is the thing the panel exists to
   surface.
+- **Logs** — the restart's own witness (v0.4.1): the standup
+  statement pinned first, then the plugin's append-only receipts
+  log (every act, restart detection, Tailscale check, resume
+  verdict — filterable), then a masked tail of the server's own
+  log. Both tails are read when the seat opens; nothing reads in
+  the background.
+- **Settings** — the server's connection config (v0.3.0):
+  built-in Tailscale (state, sign-in link, enable/disable behind
+  the two-tap confirm), pairing state, server identity,
+  listeners.
 
 Since v0.2.0 the panel drives the server through `bin/rex-bridge`,
 a small Rust client of the server's own wire protocol
@@ -42,7 +52,7 @@ new daemon — the Rex server is the daemon.
 
 ```mermaid
 flowchart LR
-  BAR[Bar widget] -->|toggle| PANEL[Panel: Server / Sessions / Blocks / Terminal / Status]
+  BAR[Bar widget] -->|toggle| PANEL[Panel: Server / Sessions / Blocks / Terminal / Status / Logs / Settings]
   PANEL -->|bin/rex-probe, bin/rex-act| BRIDGE[bin/rex-bridge]
   BRIDGE -->|rex.control.v1 websocket| SERVER[Rex server]
   PANEL -.->|transport fallback| CLI[rex CLI]
@@ -95,6 +105,49 @@ carried (only whether it differs), and the environment rides
 as variable **names** only. The raw record never reaches the
 panel, a log, or a receipt.
 
+## Restarts: the guard, the receipts, the standup (v0.4.1)
+
+A Rex server restart used to be something the panel merely
+survived. Since v0.4.1 it is something the plugin accounts for,
+in three parts:
+
+- **The Tailscale check is part of the restart.** The probe
+  remembers the server's identity and the leg's state. When a
+  new instance appears, the check runs as part of that cycle:
+  if the leg was running before the restart and the new
+  instance reports it down, the plugin restores it through
+  `server.tailscale.enable` and verifies `running` — outcome
+  **restored**. If the plugin's own record shows the last
+  Tailscale act was a deliberate disable from the panel, the
+  leg stays down — **held-deliberate**; the guard never undoes
+  a deliberate act. If the leg survived (or was never up), the
+  outcome is **not-needed**. The outcome stands in the Server
+  and Settings seats, next to the Tailscale state itself.
+- **The receipts log.** Every `bin/rex-act` invocation, every
+  restart detection, Tailscale check, and resume-verdict change
+  appends one JSON line to
+  `~/.local/state/omarchy/rex/receipts.jsonl`. Details are
+  structural — ids, counts, option keys; terminal input is a
+  byte count, never text; anything free-form passes through the
+  same masker as the resume records. The Logs seat reads this
+  log and the server's own log (masked the same way) — on open
+  and on Refresh only.
+- **The standup statement.** On each restart detection the
+  plugin composes a structured statement (schema 1): the
+  plugin and its version, the restart (old instance → new),
+  prior state, post-restart state, sessions restored, the
+  Tailscale check outcome, the resume verdicts standing, and
+  what is unknown. It lands in the probe output, pinned at the
+  top of the Logs seat, and as a receipts line — and it is
+  written to **imbuuid-mem** through mem's own verbs
+  (`mem-kind add` once for the `standup` kind, then
+  `mem-add --kind standup --source somacomarchy.rex`) whenever
+  the box carries that install, so the box's agent can
+  self-assess from it. Where mem is absent the statement says
+  so, and the write is pending the fleet standup standard
+  (SOM-DOC-11143), for which this statement is the reference
+  shape.
+
 ## Destructive actions — read this first
 
 This panel can **destroy a session** and **close a block**. Per
@@ -107,8 +160,10 @@ other way.
 **Stopping the Rex server is not in this panel** — `server.stop`
 is deliberately not a verb in `bin/rex-act`, and `bin/rex-bridge`
 refuses the method itself, one layer down. The server belongs to
-the box; this plugin never starts or stops it, and never enables
-Rex's built-in Tailscale or pairs a device.
+the box; this plugin never starts or stops it. Tailscale
+enable/disable lives in the Settings seat behind the same
+two-tap confirm (v0.3.0) — and, since v0.4.1, in the restart
+guard below. The panel does not pair devices.
 
 ## Polling
 
@@ -148,10 +203,15 @@ the hard way; the rule is structural here, not a setting.)
 - `bin/rex-probe` — the one-JSON status probe (server, session
   tree incl. detached blocks, creator enumeration,
   program-status board, the redacted resume section, counts,
-  transport mode).
+  transport mode, and the v0.4.1 watch sections: `ts_guard` and
+  `standup`). The watch code lives here too — the guard state,
+  the receipts log, `mask_text`, the standup composer and the
+  mem writer — and `bin/rex-act` imports it, one data path.
 - `bin/rex-act` — the panel's verbs (reads, the v0.2.0 spawn and
-  inspect verbs, the v0.4.0 `resume` read, + the two destructive
-  acts; no server-stop verb exists).
+  inspect verbs, the v0.4.0 `resume` read, the v0.4.1
+  `server-log` and `receipts` log reads, + the two destructive
+  acts; no server-stop verb exists). Every invocation appends
+  its receipt.
 - `bin/rex-bridge` — the socket client binary (built from
   `bridge/`; not in git — build it per `BUILD.md`). Its
   subcommands: `call`, `ping`, `config`, and (v0.4.0) `resume` —

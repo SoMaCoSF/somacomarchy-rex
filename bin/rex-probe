@@ -3,6 +3,8 @@
 # (v0.2.0 transport + spawn enumeration: SOM-DOC-11119)
 # (v0.3.0 "config" shaping for the Settings seat: SOM-DOC-11122)
 # (v0.4.0 "resume" shaping + section: SOM-DOC-11140)
+# (v0.4.1 watch: receipts log, Tailscale restart guard, standup
+#  statement, server-log masking: SOM-DOC-11142)
 # somacomarchy.rex probe: print ONE JSON status object for the plugin.
 #
 # Everything the QML surfaces know about the Rex server comes from
@@ -77,9 +79,18 @@
 #               "resume_records": int, "resumable_blocks": int},
 #    "transport": {"mode": "bridge"|"cli"|"mixed",
 #                  "fallbacks": int},
-#    "config": {...}|null}        # v0.3.0: shape_config(status,
+#    "config": {...}|null,        # v0.3.0: shape_config(status,
 #                                  # whoami) — the Settings seat's
 #                                  # read model (see below)
+#    "ts_guard": {...}|null,       # v0.4.1: the Tailscale restart
+#                                  # guard — last deliberate act and
+#                                  # the last restart check's named
+#                                  # outcome (see the watch section)
+#    "standup": {...}|null}        # v0.4.1: the most recent
+#                                  # restart standup statement (see
+#                                  # compose_standup — schema 1),
+#                                  # persisted across cycles; null
+#                                  # until a restart is detected
 #
 # Detached blocks (spawned with session.new_block and not yet
 # placed in a window) ride in "detached_blocks" — session.view
@@ -104,9 +115,11 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 
 REX = shutil.which("rex") or "/usr/bin/rex"
@@ -419,17 +432,24 @@ _TOKEN_CHARS = frozenset(
     "0123456789_-.")
 
 
-def _is_secret_flag(flag):
-    """A flag whose value is a secret: --token, --api-key,
-    --password, --auth-token, --client-secret, ..."""
-    if not isinstance(flag, str) or not flag.startswith("-"):
-        return False
-    name = flag.lstrip("-").lower()
+def _secret_name(name):
+    """A bare name (flag name or env-style key) that marks its
+    value as a secret: token, secret, password, auth, credential,
+    api-key/api_key, anything ending in -key/_key, or plain key."""
+    name = (name or "").lower()
     if not name:
         return False
     return (name == "key"
             or any(s in name for s in _SECRET_SUBSTRINGS)
             or name.endswith("-key") or name.endswith("_key"))
+
+
+def _is_secret_flag(flag):
+    """A flag whose value is a secret: --token, --api-key,
+    --password, --auth-token, --client-secret, ..."""
+    if not isinstance(flag, str) or not flag.startswith("-"):
+        return False
+    return _secret_name(flag.lstrip("-"))
 
 
 def _looks_like_token(arg):
@@ -556,6 +576,594 @@ def build_resume(sessions):
     return entries
 
 
+# ---------------------------------------------------------------
+# The watch (v0.4.1, SOM-DOC-11142): the plugin's own persistent
+# record — a receipts log, a Tailscale restart guard, and the
+# restart standup statement.
+#
+# State lives beside the panel's UI state (the rex-state rule):
+#
+#   ${XDG_STATE_HOME:-~/.local/state}/omarchy/rex/
+#     guard-state.json   the last server identity seen, the last
+#                        known Tailscale state, the last deliberate
+#                        Tailscale act, the last restart check,
+#                        the last resume verdict per block, and
+#                        the most recent standup statement
+#     receipts.jsonl     append-only, one JSON object per line:
+#                        every rex-act verb (kind "act"), restart
+#                        detections ("restart"), Tailscale checks
+#                        ("ts-check"), resume verdict changes
+#                        ("resume-verdict"), standups ("standup"),
+#                        and mem writes ("mem"). It survives
+#                        restarts of both the panel and the server
+#                        — it is the restart's own witness.
+#
+# The guard's binding semantics: a restart that LOST the leg
+# (the leg was running before, the deliberate-act record does
+# not say disable, and the new instance reports it down) gets
+# the leg restored through server.tailscale.enable, verified by
+# polling to "running". A leg the person deliberately disabled
+# from the panel stays down — the guard never undoes a
+# deliberate act. Outcomes are named: restored / held-deliberate
+# / not-needed / restore-failed.
+#
+# The standup statement (schema 1 — the reference shape for the
+# fleet standup standard, SOM-DOC-11143) is composed on every
+# restart detection and lands in three places: the probe output
+# ("standup"), the receipts log, and imbuuid-mem through mem's
+# own public verbs (mem-kind add once, then mem-add --kind
+# standup) when the box's mem install exposes them. The mem
+# write is best-effort: its outcome rides in the statement
+# itself, and a missing mem never fails a probe.
+#
+# Redaction: the 11140 rule binds everything the watch writes
+# or displays. Receipt details are structural (ids, counts,
+# method names) or pass through mask_text; terminal input is
+# logged as a byte count, never as text; server log lines pass
+# through mask_text before the panel ever sees them.
+
+GUARD_FILE = "guard-state.json"
+RECEIPTS_FILE = "receipts.jsonl"
+STANDUP_KIND = "standup"
+STANDUP_SOURCE = "somacomarchy.rex"
+STANDUP_KIND_DESC = ("Restart standup statements: a stack "
+                     "element's structured account of a restart "
+                     "(prior state, restored state, checks, "
+                     "verdicts, unknowns). Reference "
+                     "implementation: somacomarchy.rex, "
+                     "SOM-DOC-11142.")
+
+
+def _now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def plugin_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    return os.path.join(base, "omarchy", "rex")
+
+
+def guard_path():
+    return os.path.join(plugin_state_dir(), GUARD_FILE)
+
+
+def receipts_path():
+    return os.path.join(plugin_state_dir(), RECEIPTS_FILE)
+
+
+def plugin_version():
+    manifest = os.path.join(os.path.dirname(HERE),
+                            "manifest.json")
+    try:
+        with open(manifest) as fh:
+            return json.load(fh).get("version") or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def load_guard():
+    try:
+        with open(guard_path()) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_guard(guard):
+    try:
+        path = guard_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(guard, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def log_receipt(kind, fields=None):
+    """Append one entry to the receipts log. Never raises: a
+    logging failure must not break the verb or the probe that
+    caused it."""
+    entry = {"ts": _now_iso(), "kind": kind}
+    if fields:
+        entry.update(fields)
+    try:
+        os.makedirs(plugin_state_dir(), exist_ok=True)
+        with open(receipts_path(), "a") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+    return entry
+
+
+def note_ts_act(verb, via):
+    """Record a deliberate Tailscale act (the panel's ts-enable /
+    ts-disable, or the guard's own restore) in the guard state.
+    This record is what the restart guard reads to tell a lost
+    leg from a deliberate disable."""
+    guard = load_guard()
+    guard["last_act"] = {"verb": verb, "via": via, "at": _now_iso()}
+    save_guard(guard)
+
+
+def mask_text(text):
+    """mask_text(line) -> the line with secret-bearing values
+    masked, for free text (server log lines, any raw string the
+    Logs seat displays). The 11140 rule applied to prose: a
+    secret-named KEY=value keeps its key and masks the value
+    (a quoted value masks to its closing quote), the value after
+    a secret flag is masked, and a bare opaque token is masked.
+    Structural text — timestamps, words, session ids (they carry
+    ':'), paths — passes through."""
+    if text is None:
+        return ""
+    out = []
+    prev_secret = False
+    quote_secret = False
+    for part in re.split(r"(\s+)", str(text)):
+        if not part or part.isspace():
+            out.append(part)
+            continue
+        if quote_secret:
+            out.append(MASK)
+            if '"' in part or "'" in part:
+                quote_secret = False
+            prev_secret = False
+            continue
+        core = part.strip("\"'`,;()[]{}<>")
+        masked = None
+        if "=" in core:
+            key = core.split("=", 1)[0]
+            if _secret_name(key.lstrip("-")):
+                idx = part.find("=")
+                masked = part[:idx + 1] + MASK
+                val = part[idx + 1:]
+                if val.startswith('"') and not (
+                        len(val) > 1 and val.endswith('"')):
+                    quote_secret = True
+        if masked is None and prev_secret:
+            masked = MASK
+        if masked is None and _looks_like_token(core):
+            masked = MASK
+        if masked is not None:
+            out.append(masked)
+            prev_secret = False
+            continue
+        out.append(part)
+        prev_secret = _is_secret_flag(core) and "=" not in core
+    return "".join(out)
+
+
+def read_receipts(limit=200):
+    """The receipts tail, oldest first: (entries, path). Entries
+    were redacted at write time; each raw line still passes
+    through mask_text before parsing as a second belt — if the
+    masked line no longer parses, the written line (already
+    redacted) is used."""
+    path = receipts_path()
+    entries = []
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except Exception:
+        return entries, path
+    for line in lines[-max(1, limit):]:
+        line = line.strip()
+        if not line:
+            continue
+        parsed = None
+        for candidate in (mask_text(line), line):
+            try:
+                parsed = json.loads(candidate)
+                break
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, dict):
+            entries.append(parsed)
+    return entries, path
+
+
+def server_log_path():
+    """The Rex server's own log: the newest *.log under the
+    server's state dir (servers/<host-hash>.log — the running
+    server's start line names --log-max-size, so the file is
+    bounded by the server itself). REX_SERVER_LOG overrides."""
+    override = os.environ.get("REX_SERVER_LOG")
+    if override:
+        return override
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(
+        os.path.expanduser("~"), ".local", "state")
+    servers = os.path.join(base, "rex", "servers")
+    try:
+        names = [n for n in os.listdir(servers)
+                 if n.endswith(".log")]
+    except Exception:
+        return None
+    if not names:
+        return None
+    names.sort(key=lambda n: os.path.getmtime(
+        os.path.join(servers, n)))
+    return os.path.join(servers, names[-1])
+
+
+def read_server_log(limit=200):
+    """A bounded tail of the server log, newest last, every line
+    masked: (path|None, lines). Reads only the file's last
+    512 KiB, so a 50 MiB log costs a bounded read."""
+    path = server_log_path()
+    if not path or not os.path.isfile(path):
+        return None, []
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            if size > 512 * 1024:
+                fh.seek(size - 512 * 1024)
+            raw = fh.read()
+    except Exception:
+        return path, []
+    text = raw.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return path, [mask_text(ln) for ln in lines[-max(1, limit):]]
+
+
+def diff_resume_verdicts(guard, resume_entries):
+    """Log a receipt for each terminal block whose CHOSEN resume
+    verdict is newly observed, changed, or gone since the last
+    cycle — verdicts observed, without a line per poll. The
+    guard carries the previous map; this updates it."""
+    prev = guard.get("resume_verdicts") or {}
+    cur = {}
+    for entry in resume_entries or []:
+        chosen = entry.get("chosen")
+        if not chosen:
+            continue
+        cur[entry["block_id"]] = {
+            "program": chosen.get("program"),
+            "trusted": chosen.get("trusted"),
+            "untrusted_reason": chosen.get("untrusted_reason"),
+            "rule": chosen.get("rule")}
+    for block_id, sig in cur.items():
+        if block_id not in prev:
+            change = "observed"
+        elif prev[block_id] != sig:
+            change = "changed"
+        else:
+            continue
+        log_receipt("resume-verdict", {
+            "change": change, "block_id": block_id,
+            "program": sig["program"], "trusted": sig["trusted"],
+            "untrusted_reason": sig["untrusted_reason"],
+            "rule": sig["rule"]})
+    for block_id, sig in prev.items():
+        if block_id not in cur:
+            log_receipt("resume-verdict", {
+                "change": "gone", "block_id": block_id,
+                "program": sig.get("program")})
+    guard["resume_verdicts"] = cur
+
+
+def _poll_ts_state(want="running"):
+    """Poll server.status until the leg reaches `want` (the
+    ts-login polling discipline: REX_TS_POLLS reads, REX_TS_POLL_SEC
+    apart). Returns the freshest state seen, or None."""
+    try:
+        max_polls = int(os.environ.get("REX_TS_POLLS", "8"))
+    except ValueError:
+        max_polls = 8
+    try:
+        poll_sec = float(os.environ.get("REX_TS_POLL_SEC", "0.75"))
+    except ValueError:
+        poll_sec = 0.75
+    state = None
+    for _ in range(max_polls):
+        time.sleep(poll_sec)
+        try:
+            status = rex_call("server.status")
+        except Exception:
+            break
+        state = (status.get("tailscale") or {}).get("state")
+        if state == want:
+            break
+    return state
+
+
+def ts_check_on_restart(guard, status, ts):
+    """The Tailscale check, run as part of a detected restart:
+    compare the leg's state before and after, and restore a leg
+    the restart lost. Logs the restart and the check; returns
+    the check record (which the standup embeds)."""
+    prev_server = guard.get("server") or {}
+    prior_state = guard.get("tailscale_state")
+    state_before = ts.get("state")
+    last_act = guard.get("last_act")
+    log_receipt("restart", {
+        "from_instance": prev_server.get("instance_id"),
+        "to_instance": status.get("instance_id"),
+        "prior_tailscale_state": prior_state,
+        "prior_sessions": prev_server.get("session_count")})
+    action = None
+    error = None
+    state_after = state_before
+    if state_before == "running":
+        outcome = "not-needed"
+    elif last_act and last_act.get("verb") == "disable":
+        # The person's own disable stands. The act record is the
+        # authority — it wins over a possibly stale state read.
+        outcome = "held-deliberate"
+    elif prior_state == "running":
+        action = "ts-enable"
+        try:
+            allow = guard.get("allow_tailnet_members")
+            payload = {"allow_tailnet_members":
+                       True if allow is None else bool(allow)}
+            reply = rex_call("server.tailscale.enable", payload)
+            state_after = (reply.get("tailscale") or {}).get(
+                "state") or state_before
+            if state_after != "running":
+                polled = _poll_ts_state("running")
+                if polled is not None:
+                    state_after = polled
+            if state_after == "running":
+                outcome = "restored"
+                guard["last_act"] = {
+                    "verb": "enable", "via": "guard",
+                    "at": _now_iso()}
+            else:
+                outcome = "restore-failed"
+                error = ("leg did not reach running after enable "
+                         "(state %s)" % state_after)
+        except Exception as exc:
+            outcome = "restore-failed"
+            error = str(exc)
+    else:
+        outcome = "not-needed"
+    check = {"outcome": outcome, "at": _now_iso(),
+             "prior_state": prior_state,
+             "state_before": state_before,
+             "state_after": state_after,
+             "action": action, "error": error,
+             "last_act": last_act,
+             "restart": {
+                 "from_instance": prev_server.get("instance_id"),
+                 "to_instance": status.get("instance_id")}}
+    log_receipt("ts-check", {
+        "outcome": outcome, "prior_state": prior_state,
+        "state_before": state_before, "state_after": state_after,
+        "action": action, "error": error})
+    return check
+
+
+def standup_summary_line(standup):
+    """The one-line summary mem-add requires: structural only —
+    counts and the check outcome, never a program's command."""
+    ts = standup.get("tailscale_check") or {}
+    resume = standup.get("resume") or {}
+    return ("rex standup — server restarted; sessions restored "
+            "%s; tailscale %s; resume records %s (%s resumable)"
+            % (standup.get("sessions_restored"),
+               ts.get("outcome"),
+               resume.get("records"), resume.get("resumable_blocks")))
+
+
+def _mem_bin(name):
+    override = os.environ.get(
+        "REX_" + name.upper().replace("-", "_"))
+    if override:
+        return override
+    plugins_root = os.path.dirname(os.path.dirname(HERE))
+    return os.path.join(plugins_root, "somacomarchy.imbuuid-mem",
+                        "bin", name)
+
+
+def write_standup_to_mem(standup):
+    """Write the statement to imbuuid-mem through mem's own
+    public verbs: mem-kind add (once, when the kind is not yet
+    registered) and mem-add --kind standup. Best-effort — the
+    outcome returns as {"written", "id", "error"} and never
+    raises. When the box has no mem install, the error says so
+    and names the pending fleet standard instead of inventing a
+    write path."""
+    add = _mem_bin("mem-add")
+    if not (add and os.path.isfile(add) and os.access(add, os.X_OK)):
+        return {"written": False, "id": None,
+                "error": ("imbuuid-mem is not installed on this "
+                          "box (no mem-add verb found); the "
+                          "statement stands in the receipts log "
+                          "and the probe, and the mem write is "
+                          "pending the fleet standup standard "
+                          "(SOM-DOC-11143)")}
+    body = {k: v for k, v in standup.items() if k != "mem"}
+
+    def attempt():
+        proc = subprocess.run(
+            [add, "--kind", STANDUP_KIND, "--source",
+             STANDUP_SOURCE, "--summary",
+             standup_summary_line(standup), "--body",
+             json.dumps(body)],
+            capture_output=True, text=True, timeout=15)
+        out = (proc.stdout or "").strip()
+        try:
+            data = json.loads(out) if out else {}
+        except ValueError:
+            data = {}
+        if proc.returncode == 0 and data.get("id"):
+            return data["id"], None
+        return None, (data.get("error")
+                      or (proc.stderr or "mem-add failed").strip())
+
+    try:
+        record_id, error = attempt()
+        if error and "kind" in error.lower():
+            kind = _mem_bin("mem-kind")
+            subprocess.run([kind, "add", STANDUP_KIND,
+                            STANDUP_KIND_DESC],
+                           capture_output=True, text=True, timeout=15)
+            record_id, error = attempt()
+    except Exception as exc:
+        return {"written": False, "id": None, "error": str(exc)}
+    if record_id:
+        return {"written": True, "id": record_id, "error": None}
+    return {"written": False, "id": None, "error": error}
+
+
+def compose_standup(guard, status, counts, resume_entries, check):
+    """The standup statement, schema 1: what the plugin is, what
+    restarted, what the world looked like before and after, what
+    the Tailscale check did, which resume verdicts stand, and
+    what is not known. Every field is a read or a receipt — the
+    statement asserts nothing the plugin did not observe."""
+    prev_server = guard.get("server") or {}
+    verdicts = []
+    for entry in resume_entries or []:
+        chosen = entry.get("chosen")
+        if chosen:
+            verdicts.append({
+                "program": chosen.get("program"),
+                "trusted": chosen.get("trusted"),
+                "untrusted_reason": chosen.get("untrusted_reason")})
+    unknowns = []
+    if counts is None:
+        unknowns.append(
+            "the session tree could not be read this cycle, so "
+            "the restored session count is unverified")
+    read_errors = sum(1 for e in resume_entries or []
+                      if e.get("resume_error"))
+    if read_errors:
+        unknowns.append(
+            "resume records for %d terminal block(s) could not "
+            "be read" % read_errors)
+    if prev_server.get("session_count") is None:
+        unknowns.append(
+            "no pre-restart session count was recorded, so the "
+            "restored count cannot be compared against it")
+    unknowns.append(
+        "each record's relaunched-or-not disposition inside the "
+        "restart is the server's; this statement reports the "
+        "trust verdicts the API returned, not the server's "
+        "internal restore log")
+    return {
+        "kind": "standup", "schema": 1, "at": _now_iso(),
+        "plugin": {"id": "somacomarchy.rex",
+                   "version": plugin_version()},
+        "event": "server-restart",
+        "restart": {
+            "from_instance": prev_server.get("instance_id"),
+            "to_instance": status.get("instance_id")},
+        "prior": {
+            "tailscale_state": guard.get("tailscale_state"),
+            "sessions": prev_server.get("session_count")},
+        "now": {"pid": status.get("pid"),
+                "started_at": status.get("started_at"),
+                "sessions": status.get("session_count")},
+        "sessions_restored": (counts or {}).get("sessions"),
+        "tailscale_check": {
+            "outcome": check.get("outcome"),
+            "prior_state": check.get("prior_state"),
+            "state_before": check.get("state_before"),
+            "state_after": check.get("state_after"),
+            "action": check.get("action"),
+            "last_act": check.get("last_act")},
+        "resume": {
+            "records": (counts or {}).get("resume_records"),
+            "resumable_blocks": (counts or {}).get(
+                "resumable_blocks"),
+            "verdicts": verdicts},
+        "unknowns": unknowns,
+        "mem": {"written": False, "id": None, "error": None},
+    }
+
+
+def watch_step(result, status, sessions_ok=True):
+    """One probe cycle's watch work, after the reads land:
+    resume verdict changes, restart detection with its
+    Tailscale check, and — on a detection — the standup. The
+    guard state is saved every cycle (it is the next cycle's
+    memory of this one). Returns the probe's ts_guard + standup
+    sections. sessions_ok is main()'s word on whether the
+    session tree read landed — a failed read must not let the
+    standup claim a restored count of zero."""
+    guard = load_guard()
+    config = result.get("config") or {}
+    ts = config.get("tailscale") or {}
+    diff_resume_verdicts(guard, result.get("resume") or [])
+    check = None
+    prev_server = guard.get("server") or {}
+    cur_instance = status.get("instance_id")
+    restarted = bool(prev_server.get("instance_id") and cur_instance
+                     and prev_server["instance_id"] != cur_instance)
+    if restarted:
+        check = ts_check_on_restart(guard, status, ts)
+        guard["last_check"] = check
+        standup = compose_standup(
+            guard, status,
+            result.get("counts") if sessions_ok else None,
+            result.get("resume") or [], check)
+        outcome = write_standup_to_mem(standup)
+        standup["mem"] = outcome
+        log_receipt("standup", {"statement": standup})
+        log_receipt("mem", {"written": outcome["written"],
+                            "id": outcome["id"],
+                            "error": outcome["error"]})
+        guard["last_standup"] = standup
+    counts = result.get("counts") or {}
+    session_count = (counts.get("sessions") if sessions_ok
+                     else None)
+    if session_count is None:
+        session_count = status.get("session_count")
+    guard["server"] = {
+        "instance_id": cur_instance,
+        "pid": status.get("pid"),
+        "started_at": status.get("started_at"),
+        "session_count": session_count}
+    state_now = (check.get("state_after") if check
+                 else ts.get("state"))
+    if state_now is not None:
+        guard["tailscale_state"] = state_now
+    if ts.get("allow_tailnet_members") is not None:
+        guard["allow_tailnet_members"] = ts["allow_tailnet_members"]
+    save_guard(guard)
+    return {"ts_guard": {"last_act": guard.get("last_act"),
+                         "last_check": guard.get("last_check"),
+                         "state_now": state_now},
+            "standup": guard.get("last_standup")}
+
+
+def persisted_sections():
+    """The ts_guard + standup sections read from the guard state
+    alone — what the probe reports while the server is down or
+    missing, so the last standup stays visible in the Logs seat
+    exactly when the server is not there to ask."""
+    guard = load_guard()
+    return {"ts_guard": {"last_act": guard.get("last_act"),
+                         "last_check": guard.get("last_check"),
+                         "state_now": None},
+            "standup": guard.get("last_standup")}
+
+
 def empty_counts():
     return {"sessions": 0, "windows": 0, "blocks": 0,
             "terminal_blocks": 0, "blocked": 0, "working": 0,
@@ -576,11 +1184,14 @@ def main():
         "counts": empty_counts(),
         "transport": {"mode": "cli", "fallbacks": 0},
         "config": None,
+        "ts_guard": None,
+        "standup": None,
     }
     if (shutil.which("rex") is None and not _rex_exists()
             and not _bridge_available()):
         result["server"]["error"] = "rex binary not found on PATH"
         result["transport"] = transport_info()
+        result.update(persisted_sections())
         print(json.dumps(result))
         return 0
     try:
@@ -589,6 +1200,7 @@ def main():
         result["server"]["state"] = "down"
         result["server"]["error"] = str(exc)
         result["transport"] = transport_info()
+        result.update(persisted_sections())
         print(json.dumps(result))
         return 0
     server = result["server"]
@@ -610,9 +1222,11 @@ def main():
     except Exception as exc:
         if server["error"] is None:
             server["error"] = "block_creator.list: %s" % exc
+    sessions_ok = False
     try:
         listing = rex_call("session.list")
         sessions = shape_sessions(listing.get("sessions"))
+        sessions_ok = True
         result["sessions"] = sessions
         result["board"] = build_board(sessions)
         result["resume"] = build_resume(sessions)
@@ -642,6 +1256,16 @@ def main():
     except Exception as exc:
         if server["error"] is None:
             server["error"] = "session read: %s" % exc
+    # The watch (v0.4.1): verdict changes, restart detection,
+    # the Tailscale check, the standup. A watch failure degrades
+    # to the persisted sections — it never fails the probe.
+    try:
+        watch = watch_step(result, server["status"] or {},
+                           sessions_ok)
+        result["ts_guard"] = watch["ts_guard"]
+        result["standup"] = watch["standup"]
+    except Exception:
+        result.update(persisted_sections())
     result["transport"] = transport_info()
     print(json.dumps(result))
     return 0

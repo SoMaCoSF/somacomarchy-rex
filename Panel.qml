@@ -29,10 +29,13 @@ import qs.Commons
 // block's screen, input, processes, program status, and its
 // OSC 7577 program-resume records — v0.4.0, SOM-DOC-11140),
 // Status (the cross-session OSC 7501 board, blocked first),
-// Settings (the server's connection config — built-in Tailscale
-// first — v0.3.0, SOM-DOC-11122). The active tab and the terminal selection
-// persist through bin/rex-state, so the panel reopens as it was
-// left (panel standard B3/B5).
+// Logs (the restart standup pinned first, then the plugin's own
+// receipts log and the server's log tail, both read on open —
+// v0.4.1, SOM-DOC-11142), Settings (the server's connection
+// config — built-in Tailscale first — v0.3.0, SOM-DOC-11122).
+// The active tab and the terminal selection persist through
+// bin/rex-state, so the panel reopens as it was left (panel
+// standard B3/B5).
 //
 // DESTRUCTIVE ACTIONS (panel standard H4 — capability color law):
 // this panel carries two destructive verbs — destroy session and
@@ -77,7 +80,7 @@ Item {
 
   // Tab seats.
   property string activeTab: "server"
-  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status", "settings"]
+  readonly property var tabIds: ["server", "sessions", "blocks", "terminal", "status", "logs", "settings"]
 
   // Settings seat state (v0.3.0): the freshest sign-in link a
   // ts-login reply carried. The probe's config is the standing
@@ -139,6 +142,7 @@ Item {
   readonly property bool busy: actProcess.running || screenProcess.running
     || procsProcess.running || statusProcess.running
     || resumeProcess.running || blocksProcess.running
+    || logsProcess.running
     || updateCheckProcess.running || pluginUpdateProcess.running
 
   // Every terminal block on the server, flattened for the picker
@@ -305,6 +309,7 @@ Item {
 
   function onTabShown(name) {
     if (name === "terminal") root.refreshTerminal()
+    if (name === "logs") root.refreshLogs()
   }
 
   // ------------------------------------------------------------
@@ -756,6 +761,181 @@ Item {
     return line
   }
 
+  // ------------------------------------------------------------
+  // Logs seat (v0.4.1): the standup pinned first (it rides the
+  // probe), then two tails read through bin/rex-act on open and
+  // on Refresh — the plugin's receipts log and the Rex server's
+  // own log. No background reads: the seat reads when shown,
+  // like every other seat in this panel.
+
+  property var receiptEntries: []
+  property string receiptsSource: ""
+  property var serverLogLines: []
+  property string serverLogSource: ""
+  // "all" | "restart" | "acts" | "resume"
+  property string logsFilter: "all"
+  property string logsPendingOp: ""
+
+  function refreshLogs() {
+    if (logsProcess.running) return
+    root.logsPendingOp = "receipts"
+    logsProcess.command = [root.actPath, "receipts", "300"]
+    logsProcess.running = true
+  }
+
+  function applyLogs(text) {
+    var r = null
+    try { r = JSON.parse(String(text || "")) } catch (e) { r = null }
+    var op = root.logsPendingOp
+    root.logsPendingOp = ""
+    if (op === "receipts") {
+      if (r && r.ok === true) {
+        root.receiptEntries = r.entries || []
+        root.receiptsSource = String(r.source || "")
+      }
+      // Chain the server log read on the same process.
+      root.logsPendingOp = "server-log"
+      logsProcess.command = [root.actPath, "server-log", "200"]
+      logsProcess.running = true
+      return
+    }
+    if (op === "server-log" && r && r.ok === true) {
+      root.serverLogLines = r.lines || []
+      root.serverLogSource = String(r.source || "")
+    }
+  }
+
+  // The receipts the current filter shows, newest last (the log
+  // file's own order). Restart + Tailscale gathers the kinds a
+  // restart is made of; Acts shows the panel's own write verbs
+  // (reads ride "all" only — a 5-second screen poll is not an
+  // event worth a line of its own in the filtered view).
+  readonly property var filteredReceipts: {
+    var out = []
+    var all = root.receiptEntries || []
+    for (var i = 0; i < all.length; i++) {
+      var e = all[i]
+      if (root.logsFilter === "all") out.push(e)
+      else if (root.logsFilter === "restart"
+        && (e.kind === "restart" || e.kind === "ts-check"
+            || e.kind === "standup" || e.kind === "mem"))
+        out.push(e)
+      else if (root.logsFilter === "acts"
+        && e.kind === "act" && e.op === "write") out.push(e)
+      else if (root.logsFilter === "resume"
+        && e.kind === "resume-verdict") out.push(e)
+    }
+    return out
+  }
+
+  // One receipts entry as one display line. Entries arrive
+  // already redacted from the data layer.
+  function receiptLine(e) {
+    var bits = [String(e.ts || "")]
+    if (e.kind === "act") {
+      bits.push("act " + String(e.verb || "?")
+        + (e.ok ? "" : " — FAILED"))
+      var d = e.detail || {}
+      if (d.method) bits.push(String(d.method))
+      if (d.flavor) bits.push(String(d.flavor))
+      if (d.bytes !== undefined && d.bytes !== null)
+        bits.push(d.bytes + " bytes in (text never logged)")
+      if (e.error) bits.push(String(e.error))
+    } else if (e.kind === "restart") {
+      bits.push("server restart detected · instance "
+        + root.shortId(e.to_instance)
+        + " · prior tailscale " + String(e.prior_tailscale_state || "?")
+        + " · prior sessions " + String(e.prior_sessions))
+    } else if (e.kind === "ts-check") {
+      bits.push("tailscale check: " + String(e.outcome || "?")
+        + " · " + String(e.state_before || "?")
+        + " → " + String(e.state_after || "?")
+        + (e.action ? " · via " + String(e.action) : "")
+        + (e.error ? " · " + String(e.error) : ""))
+    } else if (e.kind === "resume-verdict") {
+      bits.push("resume verdict " + String(e.change || "?")
+        + " · " + String(e.program || "?")
+        + " · " + (e.trusted ? "trusted"
+            : "not trusted"
+              + (e.untrusted_reason
+                ? " (" + String(e.untrusted_reason) + ")" : "")))
+    } else if (e.kind === "standup") {
+      bits.push("standup statement composed — pinned at the top of this seat")
+    } else if (e.kind === "mem") {
+      bits.push(e.written
+        ? "standup written to imbuuid-mem · " + String(e.id || "")
+        : "standup NOT in mem — " + String(e.error || ""))
+    } else {
+      bits.push(String(e.kind || "?"))
+    }
+    return bits.join("  ·  ")
+  }
+
+  // The Tailscale restart guard's standing line, shared by the
+  // Server and Settings seats: what the last restart's check
+  // did, in the outcome's own name.
+  function tsGuardLine() {
+    var g = probe.tsGuard
+    if (!g) return ""
+    var bits = []
+    var chk = g.last_check
+    if (chk) {
+      bits.push("restart check: " + String(chk.outcome || "?")
+        + " (" + String(chk.state_before || "?")
+        + " → " + String(chk.state_after || "?") + ")")
+      if (chk.at) bits.push(String(chk.at))
+    }
+    var act = g.last_act
+    if (act) {
+      bits.push("last tailscale act: " + String(act.verb || "?")
+        + " via " + String(act.via || "?"))
+    }
+    return bits.join("  ·  ")
+  }
+
+  // The pinned standup as display lines (the Logs seat's head).
+  function standupLines() {
+    var s = probe.standup
+    if (!s) return []
+    var out = []
+    var p = s.plugin || {}
+    out.push(String(p.id || "somacomarchy.rex") + " "
+      + String(p.version || "?") + " · " + String(s.at || ""))
+    var r = s.restart || {}
+    out.push("server restarted: instance "
+      + root.shortId(r.from_instance) + " → "
+      + root.shortId(r.to_instance))
+    var prior = s.prior || {}
+    var now = s.now || {}
+    out.push("sessions restored: " + String(s.sessions_restored)
+      + " (before: " + String(prior.sessions)
+      + " · server now reports " + String(now.sessions) + ")")
+    var tc = s.tailscale_check || {}
+    out.push("tailscale check: " + String(tc.outcome || "?")
+      + " · was " + String(tc.prior_state || "?")
+      + " · found " + String(tc.state_before || "?")
+      + " · now " + String(tc.state_after || "?")
+      + (tc.action ? " · acted via " + String(tc.action) : ""))
+    var rs = s.resume || {}
+    var vbits = []
+    var vs = rs.verdicts || []
+    for (var i = 0; i < vs.length; i++)
+      vbits.push(String(vs[i].program || "?") + " "
+        + (vs[i].trusted ? "trusted"
+          : "not trusted (" + String(vs[i].untrusted_reason || "?") + ")"))
+    out.push("resume: " + String(rs.records) + " records · "
+      + String(rs.resumable_blocks) + " resumable"
+      + (vbits.length ? " · " + vbits.join(", ") : ""))
+    var mem = s.mem || {}
+    out.push(mem.written
+      ? "in imbuuid-mem: " + String(mem.id || "")
+      : "not in imbuuid-mem: " + String(mem.error || ""))
+    var un = s.unknowns || []
+    for (var j = 0; j < un.length; j++)
+      out.push("unknown: " + String(un[j]))
+    return out
+  }
+
   Probe {
     id: probe
     intervalSec: 5
@@ -839,6 +1019,15 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: function (text) { root.applyBlocksRead(text) }
+    }
+  }
+
+  Process {
+    id: logsProcess
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: function (text) { root.applyLogs(text) }
     }
   }
 
@@ -1065,6 +1254,11 @@ Item {
               onClicked: root.selectTab("status")
             }
             Button {
+              text: "Logs"
+              font.bold: root.activeTab === "logs"
+              onClicked: root.selectTab("logs")
+            }
+            Button {
               text: "Settings"
               font.bold: root.activeTab === "settings"
               onClicked: root.selectTab("settings")
@@ -1132,6 +1326,14 @@ Item {
                       ? root.val(probe.serverStatus.pairing, "state") : "—")
                 color: Color.foreground
                 font.pixelSize: Style.font.bodySmall
+              }
+              Text {
+                Layout.fillWidth: true
+                visible: root.tsGuardLine() !== ""
+                text: root.tsGuardLine()
+                color: Color.foreground
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.Wrap
               }
               Text {
                 Layout.fillWidth: true
@@ -2070,6 +2272,162 @@ Item {
           }
 
           // --------------------------------------------------
+          // LOGS seat (v0.4.1): the restart's own witness. The
+          // standup pins at the top (it rides the probe, so it
+          // is here even when the server is down); below it, the
+          // plugin's receipts log and the server's own log tail,
+          // read through bin/rex-act when the seat is shown or
+          // refreshed — never in the background.
+          ColumnLayout {
+            Layout.fillWidth: true
+            spacing: Style.space(10)
+            visible: root.activeTab === "logs"
+
+            RowLayout {
+              Layout.fillWidth: true
+              spacing: Style.space(8)
+
+              Text {
+                Layout.fillWidth: true
+                text: "What this plugin did, what the server did, and — pinned first — what the last restart looked like from here. Secrets are masked in both streams before they are shown."
+                color: Qt.darker(Color.foreground, 1.5)
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.Wrap
+              }
+              Button {
+                text: logsProcess.running ? "Reading…" : "Refresh"
+                enabled: !logsProcess.running
+                onClicked: root.refreshLogs()
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Standup — the last restart, in the plugin's own words"
+              visible: !!probe.standup
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Repeater {
+                  model: root.standupLines()
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: String(modelData)
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.Wrap
+                  }
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Plugin receipts"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(6)
+
+                RowLayout {
+                  Layout.fillWidth: true
+                  spacing: Style.space(6)
+
+                  Button {
+                    text: "All"
+                    font.bold: root.logsFilter === "all"
+                    onClicked: root.logsFilter = "all"
+                  }
+                  Button {
+                    text: "Restart + Tailscale"
+                    font.bold: root.logsFilter === "restart"
+                    onClicked: root.logsFilter = "restart"
+                  }
+                  Button {
+                    text: "Acts"
+                    font.bold: root.logsFilter === "acts"
+                    onClicked: root.logsFilter = "acts"
+                  }
+                  Button {
+                    text: "Resume"
+                    font.bold: root.logsFilter === "resume"
+                    onClicked: root.logsFilter = "resume"
+                  }
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.receiptsSource !== ""
+                  text: "source: " + root.receiptsSource
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.filteredReceipts.length === 0
+                  text: "Nothing here yet — receipts land as the panel acts, the server restarts, and resume verdicts change."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Repeater {
+                  model: root.filteredReceipts
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: root.receiptLine(modelData)
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.Wrap
+                  }
+                }
+              }
+            }
+
+            GroupBox {
+              Layout.fillWidth: true
+              title: "Rex server log"
+
+              ColumnLayout {
+                anchors.fill: parent
+                spacing: Style.space(4)
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.serverLogSource !== ""
+                  text: "source: " + root.serverLogSource
+                    + " · masked before display"
+                  color: Qt.darker(Color.foreground, 1.5)
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.serverLogLines.length === 0
+                  text: "No server log read yet — it is read when this seat opens."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
+                }
+                Repeater {
+                  model: root.serverLogLines
+                  delegate: Text {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: String(modelData)
+                    color: Color.foreground
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WrapAnywhere
+                  }
+                }
+              }
+            }
+          }
+
           // SETTINGS seat (v0.3.0): the server's connection
           // config, Tailscale first. Everything read here comes
           // from the probe's config object (server.status +
@@ -2135,6 +2493,15 @@ Item {
                         ? " · " + String(root.cfgTs.https_url) : "")
                   color: Color.foreground
                   font.pixelSize: Style.font.bodySmall
+                }
+                Text {
+                  Layout.fillWidth: true
+                  visible: root.tsGuardLine() !== ""
+                  text: root.tsGuardLine()
+                    + " — the check is part of the restart: a leg the restart lost is restored and verified; a disable you chose is never undone."
+                  color: Color.foreground
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.Wrap
                 }
                 Text {
                   Layout.fillWidth: true

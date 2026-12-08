@@ -109,6 +109,16 @@ Item {
   // never see a raw record.
   readonly property var resume: status && status.resume
     ? status.resume : []
+  // The watch (v0.4.1): the Tailscale restart guard's standing
+  // (last deliberate act, last restart check) and the most
+  // recent restart standup statement. Both persist in the
+  // probe's guard state, so they read true even on a cycle
+  // where the server is down — the statement outlives the
+  // restart it describes.
+  readonly property var tsGuard: status && status.ts_guard
+    ? status.ts_guard : null
+  readonly property var standup: status && status.standup
+    ? status.standup : null
   readonly property var counts: status && status.counts
     ? status.counts : null
 
