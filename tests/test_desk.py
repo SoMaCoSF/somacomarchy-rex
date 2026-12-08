@@ -257,18 +257,15 @@ class FakeTransport:
             return "ok"
         return ""
 
-    def dispatch(self, *args):
-        if args[0] == "workspace":
-            self.focused = int(args[1])
-            return "ok"
-        if args[0] == "movetoworkspacesilent":
-            spec = args[1]
-            ws_s, addr = spec.split(",address:")
-            for c in self.clients:
-                if c["address"] == addr:
-                    c["workspace"] = {"id": int(ws_s)}
-            return "ok"
-        return ""
+    def focus_workspace(self, workspace):
+        self.focused = workspace
+        return "ok"
+
+    def move_window(self, address, workspace):
+        for c in self.clients:
+            if c["address"] == address:
+                c["workspace"] = {"id": workspace}
+        return "ok"
 
     def launch_detached(self, cmd):
         self.clients.append(client(
@@ -328,6 +325,33 @@ class EndToEnd(unittest.TestCase):
         with open(log) as fh:
             lines = fh.read().strip().split("\n")
         self.assertEqual(len(lines), 2)
+
+
+class LuaLane(unittest.TestCase):
+    """Window moves ride hyprctl eval with Station's own
+    statement shape (SOM-DOC-11176 survey: this build's
+    hyprctl dispatch rejects the legacy comma syntax)."""
+
+    def test_move_window_lua(self):
+        transport = desk_mod.RealTransport()
+        seen = []
+        transport.run = lambda cmd, timeout=20: (
+            seen.append(cmd), (0, "ok", ""))[1]
+        transport.move_window("0xabc", 4)
+        self.assertEqual(seen[0][:2], ["hyprctl", "eval"])
+        self.assertIn("hl.dsp.window.move", seen[0][2])
+        self.assertIn('window = "address:0xabc"', seen[0][2])
+        self.assertIn("workspace = 4", seen[0][2])
+        self.assertIn("follow = false", seen[0][2])
+
+    def test_focus_workspace_lua(self):
+        transport = desk_mod.RealTransport()
+        seen = []
+        transport.run = lambda cmd, timeout=20: (
+            seen.append(cmd), (0, "ok", ""))[1]
+        transport.focus_workspace(4)
+        self.assertIn("hl.dsp.focus({ workspace = 4 })",
+                      seen[0][2])
 
 
 class Usage(unittest.TestCase):

@@ -30,8 +30,11 @@
 # switch through `omarchy-shell yakumy.station switchStation`;
 # a disabled fleet plugin enables through `omarchy-shell
 # shell setPluginEnabled <id> true`; the Ando window is an
-# ordinary Hyprland client (its webapp class) and moves with
-# hyprctl dispatch. No module is modified: the Ando seat, the
+# ordinary Hyprland client (its webapp class) and moves
+# through `hyprctl eval` (hl.dsp.window.move — the lane
+# Station itself uses; this build's hyprctl dispatch rejects
+# the legacy comma syntax). No module is modified: the Ando
+# seat, the
 # Conversation panel, the Main panel and the Hexapex panel are
 # composed, never edited.
 #
@@ -202,10 +205,25 @@ class RealTransport:
         rc, out, _ = self.run(["hyprctl", what, "-j"])
         return extract_json(out)
 
-    def dispatch(self, *args):
-        rc, out, _ = self.run(["hyprctl", "dispatch",
-                               *[str(a) for a in args]])
+    def eval_lua(self, lua):
+        rc, out, _ = self.run(["hyprctl", "eval", lua])
         return out.strip()
+
+    def move_window(self, address, workspace):
+        """Window moves ride hyprctl eval, the lane Station
+        itself uses (its Hypr.js statement factory): this
+        build's hyprctl dispatch rejects the legacy comma
+        syntax, and Station owns workspace authority besides.
+        follow=false: the window moves, the view does not."""
+        return self.eval_lua(
+            'hl.dispatch(hl.dsp.window.move({ window = '
+            '"address:%s", workspace = %d, follow = false }))'
+            % (address, workspace))
+
+    def focus_workspace(self, workspace):
+        return self.eval_lua(
+            "hl.dispatch(hl.dsp.focus({ workspace = %d }))"
+            % workspace)
 
     def launch_detached(self, cmd):
         try:
@@ -566,14 +584,18 @@ class Desk:
                 lambda s: s["ando"]["present"], timeout=30.0)
             return {**act, "ok": bool(ok and snap["ando"]["present"])}
         if kind == "move-ando":
-            t.dispatch("movetoworkspacesilent",
-                       "%s,address:%s" % (act["to"], act["address"]))
+            t.move_window(act["address"], act["to"])
             snap = self.wait_for(
                 lambda s: s["ando"]["workspace"] == act["to"])
             return {**act,
                     "ok": snap["ando"]["workspace"] == act["to"]}
         if kind == "focus-workspace":
-            t.dispatch("workspace", act["workspace"])
+            t.focus_workspace(act["workspace"])
+            snap = self.wait_for(
+                lambda s: any(
+                    (m.get("activeWorkspace") or {}).get("id")
+                    == act["workspace"]
+                    for m in s["monitors"]), timeout=5.0)
             return {**act, "ok": True}
         if kind == "enable-plugin":
             out = t.shell("shell", "setPluginEnabled",
@@ -590,8 +612,7 @@ class Desk:
             return {**act, "ok": snap["panels"][act["id"]]["up"],
                     "reply": out}
         if kind == "move-panel":
-            t.dispatch("movetoworkspacesilent",
-                       "%s,address:%s" % (act["to"], act["address"]))
+            t.move_window(act["address"], act["to"])
             snap = self.wait_for(
                 lambda s: s["panels"][act["id"]]["workspace"]
                 == act["to"])
